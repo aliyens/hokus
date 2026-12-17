@@ -4,7 +4,7 @@ A lightweight macOS menu bar utility that turns Caps Lock into a Hyper key and l
 
 Built with Rust and iced.
 
-> ⚠️ **Vibecode warning:** Hokus is experimental and was built with AI assistance. It requests powerful macOS keyboard permissions and changes global keyboard mappings. Review the code, keep backups, and try it only if you’re comfortable recovering your keyboard settings.
+> ⚠️ **Vibecode warning:** Hokus is very much slop and was built with AI assistance. It requests powerful macOS keyboard permissions and changes global keyboard mappings. Review the code, keep backups, and try it only if you’re comfortable recovering your keyboard settings.
 
 ## Features
 
