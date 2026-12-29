@@ -1,0 +1,115 @@
+namespace hokus
+
+@derive(Eq, Show)
+pub struct TargetKey {
+    pub label: str
+    pub usage: Option<u64>
+}
+
+pub fn build_targets(hyper_f18: bool) -> Vec<TargetKey> {
+    let out: Vec<TargetKey> = [TargetKey { label: "Default", usage: .None }]
+    for c in top_row_controls() {
+        out.push(TargetKey { label: c.name.clone(), usage: .Some(c.usage) })
+    }
+    let nav: [(str, u64); 22] = [
+        ("Escape", 41), ("Return", 40), ("Tab", 43), ("Space", 44),
+        ("Delete", 42), ("Forward delete", 76),
+        ("Left arrow", 80), ("Right arrow", 79), ("Up arrow", 82), ("Down arrow", 81),
+        ("Home", 74), ("End", 77), ("Page up", 75), ("Page down", 78),
+        ("Control", 224), ("Shift", 225), ("Option", 226), ("Command", 227),
+        ("Right Control", 228), ("Right Shift", 229), ("Right Option", 230), ("Right Command", 231),
+    ]
+    for (name, code) in nav {
+        out.push(TargetKey { label: name.clone(), usage: .Some(0x7000_00000 | code) })
+    }
+    let f1_12: [str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]
+    for i in 0..12 {
+        out.push(TargetKey { label: f1_12[i].clone(), usage: .Some(0x7000_00000 + 58 + i) })
+    }
+    let f13_20: [str; 8] = ["F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20"]
+    for i in 0..8 {
+        let usage = 0x7000_00000 + 104 + i
+        let label = if hyper_f18 && usage == F18 { "Hyper (F18)" } else { f13_20[i].clone() }
+        out.push(TargetKey { label, usage: .Some(usage) })
+    }
+    let letters: [str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ]
+    for i in 0..26 {
+        out.push(TargetKey { label: letters[i].clone(), usage: .Some(0x7000_00000 + 4 + i) })
+    }
+    let digits: [str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+    for i in 0..10 {
+        out.push(TargetKey { label: digits[i].clone(), usage: .Some(0x7000_00000 + 30 + i) })
+    }
+    let punct: [str; 12] = ["-", "=", "[", "]", "\\", "#", ";", "'", "`", ",", ".", "/"]
+    for i in 0..12 {
+        out.push(TargetKey { label: punct[i].clone(), usage: .Some(0x7000_00000 + 45 + i) })
+    }
+    out
+}
+
+pub fn target_labels(targets: [TargetKey]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in targets {
+        out.push(t.label.clone())
+    }
+    out
+}
+
+pub fn find_target_index(targets: [TargetKey], usage: Option<u64>) -> Option<u64> {
+    for i in 0..targets.len() {
+        if targets[i].usage == usage {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Recorded trigger key picker (matches physical macOS virtual keycodes).
+pub fn preset_trigger_labels() -> Vec<str> {
+    ["Caps Lock", "Right Command", "Fn / Globe"]
+}
+
+pub fn preset_trigger_ids() -> Vec<str> {
+    ["CapsLock", "RightCommand", "Fn"]
+}
+
+pub fn display_trigger(trigger: str) -> str {
+    match trigger {
+        "CapsLock" => "Caps Lock"
+        "RightCommand" => "Right Command"
+        "Fn" => "Fn / Globe"
+        _ => trigger.clone()
+    }
+}
+
+// Quick selectable list of keys for triggering Hyper without raw keycode guessing.
+pub fn recordable_key_names() -> Vec<str> {
+    [
+        "Caps Lock", "Right Command", "Fn / Globe",
+        "Escape", "Tab", "Space", "Return", "Delete",
+        "Left Control", "Right Control", "Left Option", "Right Option",
+        "Left Shift", "Right Shift", "Left Command",
+        "A", "S", "D", "F", "G", "H", "J", "K", "L",
+        "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P",
+        "Z", "X", "C", "V", "B", "N", "M",
+        "`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/",
+        "Left Arrow", "Right Arrow", "Down Arrow", "Up Arrow",
+    ]
+}
+
+pub fn recordable_key_ids() -> Vec<str> {
+    [
+        "CapsLock", "RightCommand", "Fn",
+        "Keycode-53", "Keycode-48", "Keycode-49", "Keycode-36", "Keycode-51",
+        "Keycode-59", "Keycode-62", "Keycode-58", "Keycode-61",
+        "Keycode-56", "Keycode-60", "Keycode-55",
+        "Keycode-0", "Keycode-1", "Keycode-2", "Keycode-3", "Keycode-5", "Keycode-4", "Keycode-38", "Keycode-40", "Keycode-37",
+        "Keycode-12", "Keycode-13", "Keycode-14", "Keycode-15", "Keycode-17", "Keycode-16", "Keycode-32", "Keycode-34", "Keycode-31", "Keycode-35",
+        "Keycode-6", "Keycode-7", "Keycode-8", "Keycode-9", "Keycode-11", "Keycode-45", "Keycode-46",
+        "Keycode-50", "Keycode-27", "Keycode-24", "Keycode-33", "Keycode-30", "Keycode-42", "Keycode-41", "Keycode-39", "Keycode-43", "Keycode-47", "Keycode-44",
+        "Keycode-123", "Keycode-124", "Keycode-125", "Keycode-126",
+    ]
+}

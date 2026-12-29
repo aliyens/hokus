@@ -1,0 +1,109 @@
+namespace hokus
+
+test "legacy_shift_and_custom_modifiers_survive_reload" {
+    let config = Config.parse_toml("include_shift = true")?
+    assert config.modifiers.include_control
+    assert config.modifiers.include_option
+    assert config.modifiers.include_command
+    assert config.modifiers.include_shift
+    assert !config.modifiers.include_fn
+
+    config.modifiers.include_command = false
+    config.modifiers.include_fn = true
+    let saved = config.to_toml()?
+    let loaded = Config.parse_toml(saved)?
+    assert loaded.modifiers.include_fn
+    assert !loaded.modifiers.include_command
+}
+
+test "legacy_function_keys_stay_separate_from_printed_controls" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/hokus-test/config.toml"
+        std.sys.Fs.make_dir_all("/tmp/hokus-test")?
+        let f1: u64 = 0x7000_0003a
+        let esc: u64 = 0x7000_00029
+        std.sys.write_text(path, "f_key_mappings = [{ from = $f1, to = $esc }]")?
+        let config = load_config_from(path)?
+        assert config.top_row_mappings.is_empty()
+        config.set_top_row_key(0x00ff_0000_0005, .Some(esc))
+        config.set_top_row_key(0x000c_0000_00cd, .Some(0x000c_0000_00e9))
+        config.set_top_row_key(0x00ff_0000_0005, .None)
+        save_config_fs(path, config)?
+        let reloaded = load_config_from(path)?
+        assert reloaded.f_key_mappings[0].from == f1
+        assert reloaded.top_row_mappings.len() == 1
+        assert reloaded.top_row_mappings[0] == KeyMapping { from: 0x000c_0000_00cd, to: 0x000c_0000_00e9 }
+    }
+}
+
+test "menu_icon_keeps_legacy_string_config_format" {
+    let c1 = Config.parse_toml("menu_bar_icon = \"default\"")?
+    assert c1.menu_bar_icon == .Default
+    let c2 = Config.parse_toml("menu_bar_icon = \"⌨️\"")?
+    assert c2.menu_bar_icon == .Emoji { value: "⌨️" }
+    let c3 = Config.parse_toml("menu_bar_icon = \"symbol:keyboard\"")?
+    assert c3.menu_bar_icon == .SfSymbol { value: "keyboard" }
+    let c4 = Config.parse_toml("menu_bar_icon = \"file:/tmp/icon.png\"")?
+    assert c4.menu_bar_icon == .CustomImage { value: "/tmp/icon.png" }
+
+    c4.menu_bar_icon = .Emoji { value: "file:/tmp/icon.png" }
+    let rt = Config.parse_toml(c4.to_toml()?)?
+    assert rt.menu_bar_icon == .Emoji { value: "file:/tmp/icon.png" }
+}
+
+test "rejects_unknown_triggers_and_duplicate_sources" {
+    let bad = [
+        "trigger = 'Keycode-invalid'",
+        "trigger = 'Keycode-999'",
+        "trigger = 'Broken'",
+        "top_row_mappings = [{ from = 51539607757, to = 30064771076 }, { from = 51539607757, to = 30064771077 }]",
+    ]
+    for input in bad {
+        let failed = try {
+            let _ = Config.parse_toml(input)?
+            false
+        } catch {
+            HokusError.Msg { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "missing_config_uses_defaults_but_malformed_config_is_preserved" {
+    provide { std.sys.MemFs } {
+        let missing = load_config_from("/tmp/does-not-exist/config.toml")?
+        assert missing.menu_bar_icon == .Default
+
+        let path = "/tmp/broken/config.toml"
+        std.sys.Fs.make_dir_all("/tmp/broken")?
+        std.sys.write_text(path, "enabled = [")?
+        let failed = try {
+            let _ = load_config_from(path)?
+            false
+        } catch {
+            HokusError.Msg { .. } => true
+        }
+        assert failed
+        assert std.sys.Fs.read_text(path)? == "enabled = ["
+    }
+}
+
+test "save_replaces_config_with_complete_toml" {
+    provide { std.sys.MemFs } {
+        let path = "/tmp/save-test/config.toml"
+        save_config_fs(path, Config.default())?
+        let loaded = load_config_from(path)?
+        assert loaded.menu_bar_icon == .Default
+        assert loaded.trigger == "CapsLock"
+    }
+}
+
+test "rejects_invalid_hid_usages_in_saved_config" {
+    let failed = try {
+        let _ = Config.parse_toml("f_key_mappings = [{ from = 1, to = 4294967296 }]")?
+        false
+    } catch {
+        HokusError.Msg { .. } => true
+    }
+    assert failed
+}

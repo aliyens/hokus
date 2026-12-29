@@ -1,0 +1,15 @@
+namespace hokus
+
+test "maps_reported_actions_without_guessing_unknown_keys" {
+    let sample = "\"FnFunctionUsageMap\" = \"0x0007003a,0x000c00cd,0x0007003b,0x000cffff\""
+    let layout = TopRowLayout.parse(sample)
+    assert layout.controls.len() == 1
+    assert layout.controls[0].name == "Play / Pause"
+    assert layout.controls[0].usage == 0x000c_0000_00cd
+    assert layout.unsupported
+    assert !layout.fallback
+
+    let empty = TopRowLayout.parse("")
+    assert empty.fallback
+    assert empty.controls.len() == TOP_ROW_COUNT
+}

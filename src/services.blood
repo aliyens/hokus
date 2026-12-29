@@ -1,0 +1,81 @@
+namespace hokus
+
+@derive(Show)
+pub enum HokusError {
+    Msg { text: str }
+}
+
+pub fn hokus_err(text: str) -> HokusError {
+    HokusError.Msg { text: text.clone() }
+}
+
+// Swappable service for reading/writing macOS UserKeyMapping (hidutil).
+pub service HidBackend {
+    fn get_raw() -> str fails { HokusError }
+    fn set_raw(payload: str) fails { HokusError }
+}
+
+pub layer HidBackend.Live: HidBackend needs { std.sys.Process } {
+    fn get_raw() -> str fails { HokusError } {
+        let cmd = std.sys.Command { args: ["property", "--get", "UserKeyMapping"], ..std.sys.command("hidutil") }
+        let out = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => fail hokus_err("could not run hidutil")
+            std.sys.Nonzero { .. } => fail hokus_err("hidutil command failed")
+        }
+        out.stdout.clone()
+    }
+
+    fn set_raw(payload: str) fails { HokusError } {
+        let cmd = std.sys.Command { args: ["property", "--set", payload.clone()], ..std.sys.command("hidutil") }
+        try {
+            let _ = std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => fail hokus_err("could not run hidutil")
+            std.sys.Nonzero { .. } => fail hokus_err("hidutil failed to apply mapping")
+        }
+    }
+}
+
+// Swappable service for reading FnFunctionUsageMap and fnState.
+pub service LayoutBackend {
+    fn read_ioreg() -> str
+    fn read_standard_fn_keys() -> bool
+}
+
+pub layer LayoutBackend.Live: LayoutBackend needs { std.sys.Process } {
+    fn read_ioreg() -> str {
+        let cmd = std.sys.Command {
+            args: ["-r", "-k", "FnFunctionUsageMap", "-d", "1", "-l"]
+            ..std.sys.command("/usr/sbin/ioreg")
+        }
+        let out = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => return ""
+            std.sys.Nonzero { .. } => return ""
+        }
+        out.stdout.clone()
+    }
+
+    fn read_standard_fn_keys() -> bool {
+        let cmd = std.sys.Command {
+            args: ["read", "-g", "com.apple.keyboard.fnState"]
+            ..std.sys.command("/usr/bin/defaults")
+        }
+        let out = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => return false
+            std.sys.Nonzero { .. } => return false
+        }
+        let s = out.stdout.trim()
+        s == "1" || s == "true" || s == "YES"
+    }
+}
+
+pub layer LayoutBackend.Empty: LayoutBackend {
+    fn read_ioreg() -> str { "" }
+    fn read_standard_fn_keys() -> bool { false }
+}

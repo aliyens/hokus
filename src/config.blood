@@ -1,0 +1,366 @@
+namespace hokus
+
+pub const F18: u64 = 0x7000_0006d
+
+@derive(Copy, Eq, Show)
+pub struct Modifiers {
+    pub include_control: bool = true
+    pub include_option: bool = true
+    pub include_command: bool = true
+    pub include_shift: bool = false
+    pub include_fn: bool = false
+}
+
+pub fn Modifiers.default() -> Modifiers {
+    Modifiers {}
+}
+
+pub fn Modifiers.flags(m: Modifiers) -> u64 {
+    let f: u64 = 0
+    if m.include_control { f = f | FLAG_CONTROL }
+    if m.include_option  { f = f | FLAG_OPTION }
+    if m.include_command { f = f | FLAG_COMMAND }
+    if m.include_shift   { f = f | FLAG_SHIFT }
+    if m.include_fn      { f = f | FLAG_FN }
+    f
+}
+
+@derive(Eq, Show)
+pub enum MenuBarIcon {
+    Default
+    Emoji { value: str }
+    SfSymbol { value: str }
+    CustomImage { value: str }
+}
+
+pub fn MenuBarIcon.value(icon: MenuBarIcon) -> Option<str> {
+    match icon {
+        .Default => .None
+        .Emoji { value } | .SfSymbol { value } | .CustomImage { value } => .Some(value.clone())
+    }
+}
+
+pub fn MenuBarIcon.same_kind(a: MenuBarIcon, b: MenuBarIcon) -> bool {
+    match (a, b) {
+        (.Default, .Default) => true
+        (.Emoji { .. }, .Emoji { .. }) => true
+        (.SfSymbol { .. }, .SfSymbol { .. }) => true
+        (.CustomImage { .. }, .CustomImage { .. }) => true
+        _ => false
+    }
+}
+
+pub fn parse_legacy_icon(raw: str) -> MenuBarIcon {
+    if raw == "default" {
+        .Default
+    } else if raw.starts_with("symbol:") {
+        .SfSymbol { value: raw[7..raw.len()].clone() }
+    } else if raw.starts_with("file:") {
+        .CustomImage { value: raw[5..raw.len()].clone() }
+    } else {
+        .Emoji { value: raw.clone() }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyMapping {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn valid_usage(value: u64) -> bool {
+    let page = value >> 32
+    let usage = value & 0xffff_ffff
+    page >= 1 && page <= 0xffff && usage >= 1 && usage <= 0xffff
+}
+
+pub fn KeyMapping.valid(m: KeyMapping) -> bool {
+    valid_usage(m.from) && valid_usage(m.to)
+}
+
+pub fn trigger_keycode(trigger: str) -> Option<u16> {
+    match trigger {
+        "CapsLock" => .Some(0x4fu16)
+        "RightCommand" => .Some(0x36u16)
+        "Fn" => .Some(0x3fu16)
+        _ => {
+            if !trigger.starts_with("Keycode-") {
+                return .None
+            }
+            let num_str = trigger[8..trigger.len()]
+            let key = try {
+                std.num.parse_u64(num_str)?
+            } catch {
+                Malformed { .. } | std.Overflow => return .None
+            }
+            let ok = (key <= 9) ||
+                (key >= 11 && key <= 51) ||
+                (key >= 53 && key <= 56) ||
+                (key >= 58 && key <= 63) ||
+                (key >= 123 && key <= 126)
+            if ok { .Some(key.to_u16()) } else { .None }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub enabled: bool = true
+    pub modifiers: Modifiers = Modifiers {}
+    pub trigger: str = "CapsLock"
+    pub suppress_native_behavior: bool = true
+    pub f_key_mappings: Vec<KeyMapping> = []
+    pub top_row_mappings: Vec<KeyMapping> = []
+    pub start_at_login: bool = false
+    pub menu_bar_icon: MenuBarIcon = .Default
+    pub template_icon: bool = true
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.set_top_row_key(mut c: Config, from: u64, target: Option<u64>) {
+    if control_name(from) is .None {
+        return
+    }
+    if target is .Some(t) && !valid_usage(t) {
+        return
+    }
+    let kept: Vec<KeyMapping> = []
+    for m in c.top_row_mappings {
+        if m.from != from {
+            kept.push(m)
+        }
+    }
+    if target is .Some(to) && to != from {
+        kept.push(KeyMapping { from, to })
+    }
+    c.top_row_mappings = kept
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".config/hokus/config.toml")
+}
+
+pub fn recovery_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".config/hokus/hidutil-recovery.toml")
+}
+
+priv fn parse_mapping_array(v: toml.Value, key: str) -> Vec<KeyMapping> fails { HokusError } {
+    let out: Vec<KeyMapping> = []
+    let .Some(items) = v.get_array(key) else {
+        return out
+    }
+    for item in items {
+        let .Some(from_i) = item.get_int("from") else {
+            fail hokus_err("Invalid keyboard mapping: missing 'from'.")
+        }
+        let .Some(to_i) = item.get_int("to") else {
+            fail hokus_err("Invalid keyboard mapping: missing 'to'.")
+        }
+        if from_i < 0 || to_i < 0 {
+            fail hokus_err("Invalid keyboard mapping: negative usage.")
+        }
+        out.push(KeyMapping { from: from_i.to_u64(), to: to_i.to_u64() })
+    }
+    out
+}
+
+priv fn sort_and_validate_mappings(mut mappings: Vec<KeyMapping>, legacy: bool, label: str) fails { HokusError } {
+    // Simple insertion sort by `from` (tiny lists, <= 20 items).
+    let n = mappings.len()
+    for i in 1..n {
+        let cur = mappings[i]
+        let j = i
+        while j > 0 && mappings[j - 1].from > cur.from {
+            mappings[j] = mappings[j - 1]
+            j = j - 1
+        }
+        mappings[j] = cur
+    }
+    for i in 1..n {
+        if mappings[i - 1].from == mappings[i].from {
+            fail hokus_err("Duplicate keyboard mapping in $label")
+        }
+    }
+    for m in mappings {
+        let known = if legacy {
+            m.from >= 0x7000_0003a && m.from <= 0x7000_00045
+        } else {
+            control_name(m.from) is .Some(_)
+        }
+        if !m.valid() || !known {
+            fail hokus_err("Invalid keyboard mapping in $label.")
+        }
+    }
+    let filtered: Vec<KeyMapping> = []
+    for m in mappings {
+        if m.from != m.to {
+            filtered.push(m)
+        }
+    }
+    mappings = filtered
+}
+
+priv fn parse_icon_value(v: toml.Value) -> MenuBarIcon fails { HokusError } {
+    let .Some(icon_val) = v.get("menu_bar_icon") else {
+        return .Default
+    }
+    match icon_val {
+        .Str { v: raw } => parse_legacy_icon(raw)
+        .Table { .. } => {
+            let .Some(kind) = icon_val.get_str("kind") else {
+                fail hokus_err("menu_bar_icon table missing 'kind'.")
+            }
+            match kind {
+                "Default" => .Default
+                "Emoji" => .Emoji { value: icon_val.get_str("value") ?? "" }
+                "SfSymbol" => .SfSymbol { value: icon_val.get_str("value") ?? "" }
+                "CustomImage" => .CustomImage { value: icon_val.get_str("value") ?? "" }
+                _ => fail hokus_err("Unsupported menu_bar_icon kind '$kind'.")
+            }
+        }
+        _ => fail hokus_err("Invalid menu_bar_icon value.")
+    }
+}
+
+pub fn Config.parse_toml(contents: str, label: str = "config.toml") -> Config fails { HokusError } {
+    let doc = try {
+        toml.parse(contents)?
+    } catch {
+        e => fail hokus_err("could not parse $label: $e")
+    }
+    let c = Config.default()
+    if doc.get_bool("enabled") is .Some(b) { c.enabled = b }
+    if doc.get_bool("include_control") is .Some(b) { c.modifiers.include_control = b }
+    if doc.get_bool("include_option") is .Some(b) { c.modifiers.include_option = b }
+    if doc.get_bool("include_command") is .Some(b) { c.modifiers.include_command = b }
+    if doc.get_bool("include_shift") is .Some(b) { c.modifiers.include_shift = b }
+    if doc.get_bool("include_fn") is .Some(b) { c.modifiers.include_fn = b }
+    if doc.get_str("trigger") is .Some(t) { c.trigger = t }
+    if doc.get_bool("suppress_native_behavior") is .Some(b) { c.suppress_native_behavior = b }
+    if doc.get_bool("template_icon") is .Some(b) { c.template_icon = b }
+    c.menu_bar_icon = parse_icon_value(doc)?
+    if trigger_keycode(c.trigger) is .None {
+        fail hokus_err("Unsupported trigger '${c.trigger}' in $label")
+    }
+    let f_maps = parse_mapping_array(doc, "f_key_mappings")?
+    sort_and_validate_mappings(mut f_maps, true, label)?
+    c.f_key_mappings = f_maps
+    let t_maps = parse_mapping_array(doc, "top_row_mappings")?
+    sort_and_validate_mappings(mut t_maps, false, label)?
+    c.top_row_mappings = t_maps
+    c
+}
+
+priv fn push_bool_kv(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_str(key)
+    out.push_str(if val { " = true\n" } else { " = false\n" })
+}
+
+priv fn push_mapping_list(mut out: std.bytes.Bytes, key: str, list: [KeyMapping]) {
+    out.push_str(key)
+    out.push_str(" = [\n")
+    for m in list {
+        out.push_str("    { from = ")
+        out.push_u64(m.from)
+        out.push_str(", to = ")
+        out.push_u64(m.to)
+        out.push_str(" },\n")
+    }
+    out.push_str("]\n")
+}
+
+pub fn Config.to_toml(c: Config) -> str fails { HokusError } {
+    let out = std.bytes.Bytes.new()
+    push_bool_kv(mut out, "enabled", c.enabled)
+    push_bool_kv(mut out, "include_control", c.modifiers.include_control)
+    push_bool_kv(mut out, "include_option", c.modifiers.include_option)
+    push_bool_kv(mut out, "include_command", c.modifiers.include_command)
+    push_bool_kv(mut out, "include_shift", c.modifiers.include_shift)
+    push_bool_kv(mut out, "include_fn", c.modifiers.include_fn)
+    out.push_str("trigger = ")
+    toml.write_toml_basic_str(mut out, c.trigger)
+    out.push_str("\n")
+    push_bool_kv(mut out, "suppress_native_behavior", c.suppress_native_behavior)
+    push_bool_kv(mut out, "template_icon", c.template_icon)
+    if !c.f_key_mappings.is_empty() {
+        out.push_str("\n")
+        push_mapping_list(mut out, "f_key_mappings", c.f_key_mappings.view_of())
+    }
+    out.push_str("\n")
+    push_mapping_list(mut out, "top_row_mappings", c.top_row_mappings.view_of())
+    out.push_str("\n[menu_bar_icon]\n")
+    match c.menu_bar_icon {
+        .Default => {
+            out.push_str("kind = \"Default\"\n")
+        }
+        .Emoji { value } => {
+            out.push_str("kind = \"Emoji\"\nvalue = ")
+            toml.write_toml_basic_str(mut out, value)
+            out.push_str("\n")
+        }
+        .SfSymbol { value } => {
+            out.push_str("kind = \"SfSymbol\"\nvalue = ")
+            toml.write_toml_basic_str(mut out, value)
+            out.push_str("\n")
+        }
+        .CustomImage { value } => {
+            out.push_str("kind = \"CustomImage\"\nvalue = ")
+            toml.write_toml_basic_str(mut out, value)
+            out.push_str("\n")
+        }
+    }
+    out.to_str() catch { Malformed { .. } => fail hokus_err("could not serialize config") }
+}
+
+pub fn load_config_from(path: str) -> Config needs { std.sys.Fs } fails { HokusError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail hokus_err("could not access $path")
+    }
+    if !exists {
+        return Config.default()
+    }
+    let contents = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail hokus_err("could not read $path")
+        Malformed { .. } => fail hokus_err("could not decode UTF-8 in $path")
+    }
+    Config.parse_toml(contents, path)?
+}
+
+pub fn save_config_fs(path: str, c: Config) needs { std.sys.Fs } fails { HokusError } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound => "."
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(path, c.to_toml()?)?
+    } catch {
+        std.sys.IoError { .. } => fail hokus_err("could not write $path")
+        HokusError.Msg { text } => fail hokus_err(text)
+    }
+}
+
+pub fn write_atomic_durable(path: str, contents: str) needs { HokusSys } fails { HokusError } {
+    let data = std.bytes.of_str(contents)
+    let rc = try {
+        provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(path)?
+            HokusSys.write_file_atomic(cs, data.view_of(), data.len())
+        }
+    } catch {
+        std.Malformed { .. } => fail hokus_err("invalid path containing NUL byte")
+    }
+    if rc != 0i32 {
+        fail hokus_err("could not atomically write $path")
+    }
+}

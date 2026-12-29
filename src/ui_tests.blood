@@ -1,0 +1,71 @@
+namespace hokus
+
+priv fn make_test_state(tab: Tab) -> AppState {
+    AppState {
+        config: Config.default()
+        config_path: "/tmp/hokus-ui-test/config.toml"
+        recovery_path: "/tmp/hokus-ui-test/hidutil-recovery.toml"
+        hid: Hidutil.new()
+        layout: TopRowLayout.parse("")
+        tab
+        accessibility: true
+        input_monitoring: true
+        tap_ready: true
+    }
+}
+
+test "settings_ui_renders_all_tabs_headless" {
+    provide { ui.WindowHost } {
+        let tabs: [Tab; 3] = [.Hyper, .TopRow, .General]
+        for tab in tabs {
+            let state = make_test_state(tab)
+            let runner = ui.app.Runner.open_headless<WinId, Msg>()
+            runner.set_quit_policy(.Explicit)
+            let alive = runner.next(
+                mut state,
+                { s, mut sh =>
+                    if s.settings_open {
+                        sh.window_with(
+                            WinId.Settings,
+                            "Hokus",
+                            ui.app.WindowSpec {
+                                kind: .Standard {
+                                    initial_size: ui.Size { w: 560.0, h: 480.0 }
+                                    min: .Some(ui.Size { w: 520.0, h: 430.0 })
+                                    close: .Close
+                                }
+                                theme: .Dark
+                            },
+                        )
+                    }
+                },
+                draw_settings,
+                { mut _s, move _msg, mut _cmds => () },
+            )
+            assert alive
+            runner.close()
+        }
+    }
+}
+
+test "status_badge_reflects_permissions_and_errors" {
+    let s = make_test_state(.Hyper)
+    let (label, tone) = s.status_info()
+    assert label == "Active"
+    assert tone == .Ok
+
+    s.accessibility = false
+    let (l2, t2) = s.status_info()
+    assert l2 == "Permissions needed"
+    assert t2 == .Warn
+
+    s.config.enabled = false
+    let (l3, t3) = s.status_info()
+    assert l3 == "Paused"
+    assert t3 == .Neutral
+
+    s.keyboard_error = .Some("boom")
+    let (l4, t4) = s.status_info()
+    assert l4 == "Mapping failed"
+    assert t4 == .Danger
+}

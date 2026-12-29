@@ -1,0 +1,230 @@
+namespace hokus
+
+// CGEventFlags constants (matching macOS Quartz headers)
+pub const FLAG_SHIFT: u64 = 0x0002_0000
+pub const FLAG_CONTROL: u64 = 0x0004_0000
+pub const FLAG_OPTION: u64 = 0x0008_0000
+pub const FLAG_COMMAND: u64 = 0x0010_0000
+pub const FLAG_FN: u64 = 0x0080_0000
+
+// CGEventType subset
+pub const EVT_KEY_DOWN: u32 = 10u32
+pub const EVT_KEY_UP: u32 = 11u32
+pub const EVT_FLAGS_CHANGED: u32 = 12u32
+
+// Return values matching macos_shim.h
+pub const TAP_KEEP: i32 = 0i32
+pub const TAP_DROP: i32 = 1i32
+pub const TAP_KEEP_FLAGS: i32 = 2i32
+
+@derive(Copy, Eq, Show)
+pub struct ModifierMask {
+    pub generic: u64
+    pub side: u64
+    pub other: u64
+}
+
+pub fn modifier_masks(key: u16) -> Option<ModifierMask> {
+    match key {
+        0x36u16 => .Some(ModifierMask { generic: FLAG_COMMAND, side: 0x10, other: 0x08 })
+        0x37u16 => .Some(ModifierMask { generic: FLAG_COMMAND, side: 0x08, other: 0x10 })
+        0x38u16 => .Some(ModifierMask { generic: FLAG_SHIFT, side: 0x02, other: 0x04 })
+        0x3cu16 => .Some(ModifierMask { generic: FLAG_SHIFT, side: 0x04, other: 0x02 })
+        0x3au16 => .Some(ModifierMask { generic: FLAG_OPTION, side: 0x20, other: 0x40 })
+        0x3du16 => .Some(ModifierMask { generic: FLAG_OPTION, side: 0x40, other: 0x20 })
+        0x3bu16 => .Some(ModifierMask { generic: FLAG_CONTROL, side: 0x01, other: 0x2000 })
+        0x3eu16 => .Some(ModifierMask { generic: FLAG_CONTROL, side: 0x2000, other: 0x01 })
+        _ => .None
+    }
+}
+
+pub fn modifier_down(key: u16, flags: u64) -> bool {
+    let .Some(m) = modifier_masks(key) else {
+        return key == 0x3fu16 && (flags & FLAG_FN) != 0
+    }
+    (flags & m.generic) != 0 && (flags & (m.side | m.other)) != m.other
+}
+
+@derive(Copy, Eq, Show)
+pub struct Keys {
+    pub trigger: Option<u16> = .None
+    pub chord: u64 = 0
+    pub held: bool = false
+    pub sent: u64 = 0
+}
+
+pub fn Keys.new(trigger: Option<u16>, chord: u64) -> Keys {
+    Keys { trigger, chord, held: false, sent: 0 }
+}
+
+pub fn Keys.without_trigger(k: Keys, flags: u64) -> u64 {
+    let out = flags
+    match k.trigger {
+        .Some(0x3fu16) | .Some(0x4fu16) => {
+            out = out & (0xffff_ffff_ffff_ffff ^ FLAG_FN)
+        }
+        .Some(key) => {
+            if modifier_masks(key) is .Some(m) {
+                out = out & (0xffff_ffff_ffff_ffff ^ m.side)
+                if (out & m.other) == 0 {
+                    out = out & (0xffff_ffff_ffff_ffff ^ m.generic)
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum TapDecision {
+    Keep
+    KeepFlags { flags: u64 }
+    Drop
+}
+
+@derive(Copy)
+pub struct SynthBatch {
+    pub events: [SynthEvent; 5]
+    pub count: u32
+}
+
+pub fn SynthBatch.empty() -> SynthBatch {
+    let z = SynthEvent { keycode: 0u16, key_down: 0u8, flags: 0 }
+    SynthBatch { events: [z, z, z, z, z], count: 0u32 }
+}
+
+pub fn Keys.transition(mut k: Keys, flags: u64) -> SynthBatch {
+    let mod_codes: [u16; 5] = [0x3bu16, 0x3au16, 0x37u16, 0x38u16, 0x3fu16]
+    let mod_masks: [u64; 5] = [FLAG_CONTROL, FLAG_OPTION, FLAG_COMMAND, FLAG_SHIFT, FLAG_FN]
+    let clean = k.without_trigger(flags)
+    let current = clean | k.sent
+    let batch = SynthBatch.empty()
+    let down = k.held
+
+    for i in 0..5 {
+        let idx = if down { i } else { 4 - i }
+        let code = mod_codes[idx]
+        let mask = mod_masks[idx]
+        let inv = 0xffff_ffff_ffff_ffff ^ mask
+        if down {
+            if (current & mask) != 0 || (k.chord & mask) == 0 {
+                continue
+            }
+            k.sent = k.sent | mask
+            current = current | mask
+        } else {
+            if (k.sent & mask) == 0 {
+                continue
+            }
+            if (clean & mask) != 0 {
+                k.sent = k.sent & inv
+                continue
+            }
+            k.sent = k.sent & inv
+            if (clean & mask) == 0 {
+                current = current & inv
+            }
+        }
+        let n = batch.count.to_u64()
+        batch.events[n] = SynthEvent {
+            keycode: code
+            key_down: if down { 1u8 } else { 0u8 }
+            flags: current
+        }
+        batch.count = batch.count + 1u32
+    }
+    batch
+}
+
+pub fn Keys.handle(mut k: Keys, key: u16, kind: u32, flags: u64) -> (TapDecision, SynthBatch) {
+    if k.trigger is .Some(trig) && trig == key {
+        let was_held = k.held
+        k.held = if kind == EVT_KEY_DOWN {
+            true
+        } else if kind == EVT_FLAGS_CHANGED {
+            modifier_down(key, flags)
+        } else {
+            false
+        }
+        let batch = if was_held != k.held {
+            k.transition(flags)
+        } else {
+            SynthBatch.empty()
+        }
+        return (.Drop, batch)
+    }
+    if !k.held {
+        return (.Keep, SynthBatch.empty())
+    }
+    let updated = k.without_trigger(flags) | k.chord
+    if updated != flags {
+        (.KeepFlags { flags: updated }, SynthBatch.empty())
+    } else {
+        (.Keep, SynthBatch.empty())
+    }
+}
+
+pub fn Keys.release(mut k: Keys, physical_flags: u64) -> SynthBatch {
+    k.held = false
+    if k.sent == 0 {
+        return SynthBatch.empty()
+    }
+    k.transition(physical_flags)
+}
+
+pub fn Keys.configure(mut k: Keys, trigger: Option<u16>, chord: u64, physical_flags: u64) -> SynthBatch {
+    let batch = if k.trigger != trigger || k.chord != chord {
+        k.release(physical_flags)
+    } else {
+        SynthBatch.empty()
+    }
+    k.trigger = trigger
+    k.chord = chord
+    batch
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct CKeys {
+    pub trigger: i32
+    pub held: u8
+    pub _pad0: u8 = 0u8
+    pub _pad1: u8 = 0u8
+    pub _pad2: u8 = 0u8
+    pub chord: u64
+    pub sent: u64
+}
+
+// Exported C ABI wrapper for benchmarking Blood's @export callback path vs C hot path.
+@export("hokus_blood_chord_handle")
+pub fn blood_chord_handle(
+    mut state: CKeys,
+    keycode: u16,
+    kind: u32,
+    flags: u64,
+    mut out_flags: u64,
+    mut out_events: [SynthEvent],
+    mut out_count: u32,
+) -> i32 {
+    let trig: Option<u16> = if state.trigger >= 0i32 { .Some(state.trigger.to_u16()) } else { .None }
+    let k = Keys { trigger: trig, chord: state.chord, held: state.held != 0u8, sent: state.sent }
+    let (dec, batch) = k.handle(keycode, kind, flags)
+    state.held = if k.held { 1u8 } else { 0u8 }
+    state.sent = k.sent
+    out_count = batch.count
+    let limit = std.num.min(batch.count.to_u64(), out_events.len())
+    for i in 0..limit {
+        out_events[i] = batch.events[i]
+    }
+    match dec {
+        .Keep => {
+            out_flags = flags
+            TAP_KEEP
+        }
+        .Drop => TAP_DROP
+        .KeepFlags { flags: f } => {
+            out_flags = f
+            TAP_KEEP_FLAGS
+        }
+    }
+}

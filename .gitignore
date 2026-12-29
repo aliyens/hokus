@@ -1,2 +1,6 @@
 /target/
+/dist/
+/build/
 .DS_Store
+*.o
+*.dSYM/

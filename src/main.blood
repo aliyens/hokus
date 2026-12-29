@@ -1,0 +1,743 @@
+namespace hokus
+
+priv fn bundled_resource(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    // Resolve relative to executable (Hokus.app/Contents/Resources/<name>) or dev repo assets/.
+    let exe_dir = std.sys.Env.arg(0) ?? ""
+    if !exe_dir.is_empty() {
+        let p1 = try {
+            let bin_dir = std.path.parent(exe_dir)?
+            let contents = std.path.parent(bin_dir)?
+            std.path.join(contents, "Resources/$name")
+        } catch {
+            NotFound => ""
+        }
+        if !p1.is_empty() && (std.sys.Fs.exists(p1) ?? false) {
+            return .Some(p1)
+        }
+    }
+    let dev = "assets/$name"
+    if std.sys.Fs.exists(dev) ?? false {
+        return .Some(dev)
+    }
+    .None
+}
+
+priv fn apply_default_tray_icon(use_tpl: bool) needs { HokusSys, std.sys.Env, std.sys.Fs } {
+    if bundled_resource("menubar.png") is .Some(p) {
+        let rc = with_cstr_i32(p) { cs => HokusSys.tray_set_image_file(cs, use_tpl) } ?? -1i32
+        if rc == 0i32 { return }
+    }
+    let _ = with_cstr_i32("command.square.fill") { cs => HokusSys.tray_set_sf_symbol(cs, true) } ?? -1i32
+}
+
+priv fn apply_tray_icon(icon: MenuBarIcon, template: bool) -> Option<str> needs { HokusSys, std.sys.Env, std.sys.Fs } {
+    match icon {
+        .Default => {
+            apply_default_tray_icon(template)
+            .None
+        }
+        .Emoji { value } => {
+            if value.trim().is_empty() {
+                apply_default_tray_icon(true)
+                return .Some("Using default icon: enter an icon or text")
+            }
+            let rc = with_cstr_i32(value) { cs => HokusSys.tray_set_title(cs) } ?? -1i32
+            if rc != 0i32 {
+                apply_default_tray_icon(true)
+                return .Some("Using default icon: could not set menu bar text")
+            }
+            .None
+        }
+        .SfSymbol { value } => {
+            if value.trim().is_empty() {
+                apply_default_tray_icon(true)
+                return .Some("Using default icon: enter an SF Symbol name")
+            }
+            let rc = with_cstr_i32(value) { cs => HokusSys.tray_set_sf_symbol(cs, template) } ?? -1i32
+            if rc != 0i32 {
+                apply_default_tray_icon(true)
+                return .Some("Using default icon: unknown SF Symbol '$value'")
+            }
+            .None
+        }
+        .CustomImage { value } => {
+            if value.trim().is_empty() {
+                apply_default_tray_icon(true)
+                return .Some("Using default icon: choose a PNG or ICO image")
+            }
+            let rc = with_cstr_i32(value) { cs => HokusSys.tray_set_image_file(cs, template) } ?? -1i32
+            if rc != 0i32 {
+                apply_default_tray_icon(true)
+                return .Some("Using default icon: could not open image '$value'")
+            }
+            .None
+        }
+    }
+}
+
+priv fn set_accessory_helper(accessory: bool, dock_icon: Option<str>) needs { HokusSys } {
+    match dock_icon {
+        .Some(p) => {
+            try {
+                provide { std.mem.Arena } {
+                    let cs = std.ffi.CStr.from_str(p)?
+                    HokusSys.set_accessory(accessory, .Some(cs))
+                }
+            } catch {
+                std.Malformed { .. } => HokusSys.set_accessory(accessory, .None)
+            }
+        }
+        .None => HokusSys.set_accessory(accessory, .None)
+    }
+}
+
+priv fn show_error_dialog(message: str) needs { HokusSys } {
+    let _ = with_cstr_unit("Hokus") { title_cs =>
+        let _ = with_cstr_unit(message) { msg_cs =>
+            HokusSys.show_error_alert(title_cs, msg_cs)
+        } ?? ()
+    } ?? ()
+}
+
+priv fn pick_icon_dialog() -> Option<str> needs { HokusSys } {
+    let buf: Vec<u8> = Vec.filled(2048, 0u8)
+    let cap = buf.len()
+    let rc = HokusSys.pick_icon_file(mut buf.items.slice_mut(0, cap), cap)
+    if rc == 0i32 {
+        let s = c_buf_to_str(buf.view_of())
+        if !s.is_empty() { return .Some(s) }
+    }
+    .None
+}
+
+priv fn set_autostart_live(enable: bool, interactive: bool) -> Option<str> needs { HokusSys } {
+    let err_buf: Vec<u8> = Vec.filled(512, 0u8)
+    let cap = err_buf.len()
+    let rc = HokusSys.autostart_set(enable, interactive, mut err_buf.items.slice_mut(0, cap), cap)
+    if rc == 0i32 {
+        .None
+    } else {
+        let msg = c_buf_to_str(err_buf.view_of())
+        .Some(if msg.is_empty() { "Could not update login item." } else { msg })
+    }
+}
+
+priv fn sync_engine(mut s: AppState) needs { HokusSys, HidBackend, LayoutBackend, std.sys.Fs } {
+    let chord = s.config.modifiers.flags()
+    let has_access = s.has_access()
+    let effective = s.config.clone()
+    effective.enabled = effective.enabled && has_access
+    let inactive = s.recording || chord == 0
+    effective.suppress_native_behavior = effective.suppress_native_behavior && !inactive
+
+    if s.should_sync_hid {
+        s.should_sync_hid = false
+        let res = try {
+            s.hid.update_live(effective, s.recovery_path)?
+            Option<str>.None
+        } catch {
+            HokusError.Msg { text } => Option<str>.Some(text)
+        }
+        s.keyboard_error = res
+        s.should_sync_tap = true
+    }
+
+    if s.should_sync_tap {
+        s.should_sync_tap = false
+        if s.hid.owns_caps() {
+            HokusSys.event_tap_configure(0x4fi32, chord)
+        } else if s.keyboard_error is .None || !effective.enabled || inactive || effective.trigger == "CapsLock" {
+            let trig_code: i32 = if effective.enabled && !inactive && effective.trigger != "CapsLock" {
+                match trigger_keycode(effective.trigger) {
+                    .Some(kc) => kc.to_i32()
+                    .None => -1i32
+                }
+            } else {
+                -1i32
+            }
+            HokusSys.event_tap_configure(trig_code, chord)
+        }
+    }
+
+    if s.should_detect_layout {
+        s.should_detect_layout = false
+        s.layout = TopRowLayout.detect()
+    }
+}
+
+priv fn save_and_apply(mut s: AppState, move next: Config, icon_changed: bool) needs { HokusSys, std.sys.Env, std.sys.Fs } {
+    let saved = try {
+        let parent = try { std.path.parent(s.config_path)? } catch { NotFound => "." }
+        let _ = try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => () }
+        write_atomic_durable(s.config_path, next.to_toml()?)?
+        Option<str>.None
+    } catch {
+        HokusError.Msg { text } => Option<str>.Some("Settings could not be saved: $text")
+    }
+    if saved is .Some(err) {
+        s.config_error = .Some(err)
+        HokusSys.tray_set_enabled(s.config.enabled)
+        return
+    }
+    s.config = next
+    s.config_error = .None
+    HokusSys.tray_set_enabled(s.config.enabled)
+    if icon_changed {
+        s.icon_error = apply_tray_icon(s.config.menu_bar_icon, s.config.template_icon)
+    } else {
+        s.should_sync_hid = true
+        s.should_sync_tap = true
+    }
+}
+
+priv fn update_app(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { HokusSys, HidBackend, LayoutBackend, std.sys.Env, std.sys.Fs } {
+    let next = s.config.clone()
+    let save = false
+    let icon_change = false
+
+    match move msg {
+        .Poll => {
+            if HokusSys.signals_take_terminated() {
+                s.quit_requested = true
+                s.running = false
+                cmds.quit()
+                return
+            }
+            if HokusSys.take_open_on_launch() && !s.settings_open {
+                s.settings_open = true
+                set_accessory_helper(false, s.dock_icon_path)
+            }
+            if HokusSys.take_minimized() && s.settings_open {
+                s.settings_open = false
+                s.recording = false
+                set_accessory_helper(true, s.dock_icon_path)
+            }
+            let tray_act = HokusSys.tray_take_action()
+            if tray_act == 1i32 {
+                next.enabled = !next.enabled
+                save = true
+            } else if tray_act == 2i32 {
+                s.settings_open = true
+                set_accessory_helper(false, s.dock_icon_path)
+                HokusSys.configure_titlebar()
+            } else if tray_act == 3i32 {
+                s.quit_requested = true
+                s.running = false
+                cmds.quit()
+                return
+            }
+            if HokusSys.watchdog_take_pending() {
+                s.should_sync_hid = true
+                s.should_sync_tap = true
+                s.should_detect_layout = true
+            }
+            let ready = HokusSys.event_tap_ready()
+            if ready != s.tap_ready {
+                s.tap_ready = ready
+                s.should_sync_hid = true
+                s.should_sync_tap = true
+            }
+            let now = HokusSys.now_ns()
+            let poll_interval: u64 = if !s.settings_open && s.has_access() { 10_000_000_000 } else { 2_000_000_000 }
+            if now - s.last_perm_poll_ns >= poll_interval {
+                s.last_perm_poll_ns = now
+                let ax = HokusSys.check_accessibility()
+                let im = HokusSys.check_input_monitoring()
+                if ax != s.accessibility || im != s.input_monitoring {
+                    s.accessibility = ax
+                    s.input_monitoring = im
+                    s.should_sync_hid = true
+                    s.should_sync_tap = true
+                }
+                if s.settings_open {
+                    let autostart_on = HokusSys.autostart_enabled()
+                    if autostart_on != s.config.start_at_login {
+                        s.config.start_at_login = autostart_on
+                        s.login_error = .None
+                    }
+                }
+            }
+            // Debounced menu-bar icon text commit (350 ms)
+            if s.icon_dirty_at_ns > 0 && now - s.icon_dirty_at_ns >= 350_000_000 {
+                s.icon_dirty_at_ns = 0
+                match next.menu_bar_icon {
+                    .Emoji { .. } => next.menu_bar_icon = .Emoji { value: s.icon_field.value.clone() }
+                    .SfSymbol { .. } => next.menu_bar_icon = .SfSymbol { value: s.icon_field.value.clone() }
+                    .CustomImage { .. } => next.menu_bar_icon = .CustomImage { value: s.icon_field.value.clone() }
+                    .Default => {}
+                }
+                save = true
+                icon_change = true
+            }
+        }
+        .SignalQuit | .Quit => {
+            s.quit_requested = true
+            s.running = false
+            cmds.quit()
+            return
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            s.recording = false
+            s.trigger_menu_open = false
+            s.open_top_row_source = .None
+            set_accessory_helper(true, s.dock_icon_path)
+            let settings_session = false
+            for arg in std.os.args() {
+                if arg == "--settings-session" { settings_session = true }
+            }
+            if settings_session {
+                s.running = false
+                s.quit_requested = true
+                cmds.quit()
+                return
+            }
+            // End this UI session and free its graphics allocations. The
+            // outer tray loop continues to own the process.
+            cmds.quit()
+            return
+        }
+        .ToggleEnabled => {
+            next.enabled = !next.enabled
+            save = true
+        }
+        .ToggleControl => { next.modifiers.include_control = !next.modifiers.include_control; save = true }
+        .ToggleOption  => { next.modifiers.include_option  = !next.modifiers.include_option;  save = true }
+        .ToggleCommand => { next.modifiers.include_command = !next.modifiers.include_command; save = true }
+        .ToggleShift   => { next.modifiers.include_shift   = !next.modifiers.include_shift;   save = true }
+        .ToggleFn      => { next.modifiers.include_fn      = !next.modifiers.include_fn;      save = true }
+        .ToggleTriggerMenu => {
+            s.trigger_menu_open = !s.trigger_menu_open
+            s.open_top_row_source = .None
+        }
+        .SelectTrigger { index } => {
+            let ids = preset_trigger_ids()
+            if index < ids.len() {
+                next.trigger = ids[index].clone()
+                s.trigger_menu_open = false
+                s.recording = false
+                save = true
+            }
+        }
+        .ToggleRecordMode => {
+            s.recording = !s.recording
+            s.trigger_menu_open = false
+            s.should_sync_hid = true
+            s.should_sync_tap = true
+        }
+        .SelectRecordedTrigger { index } => {
+            let ids = recordable_key_ids()
+            if index < ids.len() {
+                next.trigger = ids[index].clone()
+                s.recording = false
+                save = true
+            }
+        }
+        .SelectTab { tab } => {
+            s.tab = tab
+            s.recording = false
+            s.trigger_menu_open = false
+            s.open_top_row_source = .None
+            if tab == .TopRow {
+                s.should_detect_layout = true
+            }
+            s.should_sync_hid = true
+            s.should_sync_tap = true
+        }
+        .ToggleTopRowMenu { source } => {
+            if s.open_top_row_source is .Some(cur) && cur == source {
+                s.open_top_row_source = .None
+            } else {
+                s.open_top_row_source = .Some(source)
+            }
+            s.trigger_menu_open = false
+        }
+        .SelectTopRowTarget { source, index } => {
+            let hyper_f18 = s.config.trigger == "CapsLock" &&
+                s.config.suppress_native_behavior &&
+                s.config.modifiers.flags() != 0
+            let targets = build_targets(hyper_f18)
+            if index < targets.len() {
+                next.set_top_row_key(source, targets[index].usage)
+                s.open_top_row_source = .None
+                save = true
+            }
+        }
+        .SelectIconMode { index } => {
+            s.icon_dirty_at_ns = 0
+            match index {
+                0 => {
+                    next.menu_bar_icon = .Default
+                    next.template_icon = true
+                    s.icon_field.set("")
+                }
+                1 => {
+                    let cur = s.config.menu_bar_icon.value() ?? "H"
+                    next.menu_bar_icon = .Emoji { value: cur.clone() }
+                    s.icon_field.set(cur)
+                }
+                2 => {
+                    let cur = s.config.menu_bar_icon.value() ?? "keyboard"
+                    next.menu_bar_icon = .SfSymbol { value: cur.clone() }
+                    s.icon_field.set(cur)
+                }
+                _ => {
+                    let cur = s.config.menu_bar_icon.value() ?? ""
+                    next.menu_bar_icon = .CustomImage { value: cur.clone() }
+                    s.icon_field.set(cur)
+                }
+            }
+            save = true
+            icon_change = true
+        }
+        .IconFieldChanged { text } => {
+            s.icon_field.set(text)
+            s.icon_dirty_at_ns = HokusSys.now_ns()
+        }
+        .CommitIcon => {
+            s.icon_dirty_at_ns = 0
+            match next.menu_bar_icon {
+                .Emoji { .. } => next.menu_bar_icon = .Emoji { value: s.icon_field.value.clone() }
+                .SfSymbol { .. } => next.menu_bar_icon = .SfSymbol { value: s.icon_field.value.clone() }
+                .CustomImage { .. } => next.menu_bar_icon = .CustomImage { value: s.icon_field.value.clone() }
+                .Default => {}
+            }
+            save = true
+            icon_change = true
+        }
+        .ChooseIconFile => {
+            if pick_icon_dialog() is .Some(path) {
+                s.icon_dirty_at_ns = 0
+                s.icon_field.set(path.clone())
+                next.menu_bar_icon = .CustomImage { value: path.clone() }
+                let lower = std.text.ascii_lower_str(path)
+                next.template_icon = lower.ends_with(".png")
+                save = true
+                icon_change = true
+            }
+        }
+        .ToggleTemplateIcon => {
+            next.template_icon = !next.template_icon
+            save = true
+            icon_change = true
+        }
+        .ToggleStartAtLogin => {
+            let want = !s.config.start_at_login
+            s.login_error = set_autostart_live(want, true)
+            s.config.start_at_login = HokusSys.autostart_enabled()
+        }
+        .OpenAccessibility => HokusSys.open_accessibility()
+        .OpenInputMonitoring => HokusSys.open_input_monitoring()
+    }
+
+    if save {
+        save_and_apply(mut s, move next, icon_change)
+    }
+    sync_engine(mut s)
+}
+
+priv fn background_step(mut s: AppState) needs { HokusSys, HidBackend, LayoutBackend, std.sys.Env, std.sys.Fs } {
+    if HokusSys.signals_take_terminated() {
+        s.running = false
+        s.quit_requested = true
+        return
+    }
+    if HokusSys.take_open_on_launch() && !s.settings_open {
+        s.settings_open = true
+        set_accessory_helper(false, s.dock_icon_path)
+    }
+    let action = HokusSys.tray_take_action()
+    if action == 1i32 {
+        let next = s.config.clone()
+        next.enabled = !next.enabled
+        save_and_apply(mut s, move next, false)
+    } else if action == 2i32 {
+        s.settings_open = true
+        set_accessory_helper(false, s.dock_icon_path)
+    } else if action == 3i32 {
+        s.running = false
+        s.quit_requested = true
+        return
+    }
+    if HokusSys.watchdog_take_pending() {
+        s.should_sync_hid = true
+        s.should_sync_tap = true
+        s.should_detect_layout = true
+    }
+    let ready = HokusSys.event_tap_ready()
+    if ready != s.tap_ready {
+        s.tap_ready = ready
+        s.should_sync_hid = true
+        s.should_sync_tap = true
+    }
+    let now = HokusSys.now_ns()
+    if now - s.last_perm_poll_ns >= 10_000_000_000 {
+        s.last_perm_poll_ns = now
+        let ax = HokusSys.check_accessibility()
+        let im = HokusSys.check_input_monitoring()
+        if ax != s.accessibility || im != s.input_monitoring {
+            s.accessibility = ax
+            s.input_monitoring = im
+            s.should_sync_hid = true
+            s.should_sync_tap = true
+        }
+    }
+    sync_engine(mut s)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { HokusSys } {
+            provide { HidBackend.Live } {
+                provide { LayoutBackend.Live } {
+                    provide { ui.WindowHost } {
+                        run_app()
+                }
+                    }
+            }
+        }
+    }
+}
+
+priv fn run_app() -> u8 needs { HokusSys, HidBackend, LayoutBackend, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    if HokusSys.acquire_instance_lock() != 0i32 {
+        return 0u8
+    }
+    defer HokusSys.release_instance_lock()
+
+    HokusSys.signals_install()
+    let rec_path = recovery_path()
+    let cfg_path = config_path()
+    let cfg_parent = try { std.path.parent(cfg_path)? } catch { NotFound => "." }
+    let helper_state_path = std.path.join(cfg_parent, "helper-runtime.conf")
+
+    let helper_start = false
+    let helper_stop = false
+    let helper_toggle = false
+    let settings_session = false
+    for arg in std.os.args() {
+        if arg == "--helper-start" { helper_start = true }
+        if arg == "--helper-stop" { helper_stop = true }
+        if arg == "--helper-toggle" { helper_toggle = true }
+        if arg == "--settings-session" { settings_session = true }
+    }
+    let helper_mode = helper_start || helper_stop || helper_toggle
+
+    // Recover any interrupted HID mapping before loading/starting.
+    try {
+        recover_pending(rec_path)?
+    } catch {
+        HokusError.Msg { text } => {
+            if !helper_mode { show_error_dialog("Keyboard recovery failed: $text") }
+            return 1u8
+        }
+    }
+
+    if helper_stop {
+        return 0u8
+    }
+
+    if helper_start && HokusSys.has_legacy_agent() {
+        let _ = set_autostart_live(true, false)
+    }
+
+    let cfg = try {
+        load_config_from(cfg_path)?
+    } catch {
+        HokusError.Msg { text } => {
+            if !helper_mode { show_error_dialog(text) }
+            return 1u8
+        }
+    }
+
+    if helper_start || helper_toggle {
+        if helper_toggle {
+            cfg.enabled = !cfg.enabled
+            try {
+                write_atomic_durable(cfg_path, cfg.to_toml()?)?
+            } catch {
+                HokusError.Msg { text } => {
+                    if !helper_mode { show_error_dialog("Settings could not be saved: $text") }
+                    return 1u8
+                }
+            }
+        }
+        let effective = cfg.clone()
+        effective.enabled = effective.enabled && HokusSys.check_accessibility() && HokusSys.check_input_monitoring()
+        let hid = Hidutil.new()
+        try {
+            hid.update_live(effective, rec_path)?
+        } catch {
+            HokusError.Msg { text } => {
+                if !helper_mode { show_error_dialog("Keyboard setup failed: $text") }
+                return 1u8
+            }
+        }
+        let trigger: i32 = if effective.enabled && effective.modifiers.flags() != 0 {
+            if hid.owns_caps() {
+                0x4fi32
+            } else {
+                match trigger_keycode(effective.trigger) {
+                    .Some(kc) => kc.to_i32()
+                    .None => -1i32
+                }
+            }
+        } else {
+            -1i32
+        }
+        let icon_kind = "Default"
+        match effective.menu_bar_icon {
+            .Default => {}
+            .Emoji { .. } => icon_kind = "Emoji"
+            .SfSymbol { .. } => icon_kind = "SfSymbol"
+            .CustomImage { .. } => icon_kind = "CustomImage"
+        }
+        let icon_value = effective.menu_bar_icon.value() ?? ""
+        let template = if effective.template_icon { "true" } else { "false" }
+        let snapshot = "enabled=${effective.enabled}\ntrigger=$trigger\nchord=${effective.modifiers.flags()}\nicon_kind=$icon_kind\nicon_value=$icon_value\ntemplate=$template\n"
+        let saved = try {
+            write_atomic_durable(helper_state_path, snapshot)?
+            true
+        } catch {
+            HokusError.Msg { .. } => false
+        }
+        return if saved { 0u8 } else { 1u8 }
+    }
+
+    let login_error: Option<str> = if HokusSys.has_legacy_agent() {
+        set_autostart_live(true, false)
+    } else {
+        .None
+    }
+    cfg.start_at_login = HokusSys.autostart_enabled()
+
+    let background = false
+    for arg in std.os.args() {
+        if arg == "--background" { background = true }
+    }
+    let dock_icon = bundled_resource("icon.png")
+    if !background {
+        HokusSys.observe_launch()
+    }
+    HokusSys.observe_minimize()
+
+    if !settings_session {
+        let tray_rc = HokusSys.tray_init(cfg.enabled, .None)
+        if tray_rc != 0i32 {
+            show_error_dialog("Could not create menu bar item.")
+            return 1u8
+        }
+        defer HokusSys.tray_destroy()
+    }
+
+    let icon_error = apply_tray_icon(cfg.menu_bar_icon, cfg.template_icon)
+
+    if !settings_session {
+        if HokusSys.event_tap_start() != 0i32 {
+            show_error_dialog("Could not start keyboard event tap.")
+            return 1u8
+        }
+        defer HokusSys.event_tap_stop()
+    }
+
+    if !settings_session {
+        let _ = HokusSys.watchdog_start()
+        defer HokusSys.watchdog_stop()
+    }
+
+    defer {
+        if !settings_session {
+            let _ = try { recover_pending(rec_path)? } catch { HokusError.Msg { .. } => () }
+        }
+    }
+
+    let start_open = settings_session || (!background && !HokusSys.autostart_launched_at_login())
+    set_accessory_helper(!start_open, dock_icon)
+
+    let init_field = ui.TextField {}
+    if cfg.menu_bar_icon.value() is .Some(v) {
+        init_field.set(v)
+    }
+
+    let state = AppState {
+        config: cfg
+        config_path: cfg_path
+        recovery_path: rec_path.clone()
+        hid: Hidutil.new()
+        layout: TopRowLayout.empty()
+        settings_open: start_open
+        icon_field: init_field
+        tap_ready: HokusSys.event_tap_ready()
+        accessibility: HokusSys.check_accessibility()
+        input_monitoring: HokusSys.check_input_monitoring()
+        icon_error
+        login_error
+        dock_icon_path: dock_icon
+        last_perm_poll_ns: HokusSys.now_ns()
+    }
+    sync_engine(mut state)
+
+    while state.running {
+        if state.settings_open {
+            let runner = ui.app.Runner.open<WinId, Msg>()
+            runner.set_quit_policy(.Explicit)
+            runner.set_idle_wait_ms(200)
+            let sig_fd = HokusSys.signals_fd()
+            let titlebar_done = false
+            while state.settings_open && state.running {
+                let alive = runner.next(
+                    mut state,
+                    { s, mut sh =>
+                        sh.window_with(
+                            WinId.Settings,
+                            "Hokus",
+                            ui.app.WindowSpec {
+                                kind: .Standard {
+                                    initial_size: ui.Size { w: 560.0, h: 480.0 }
+                                    min: .Some(ui.Size { w: 520.0, h: 430.0 })
+                                    close: .Ask
+                                }
+                                theme: .Dark
+                            },
+                        )
+                        sh.on_close(Msg.CloseSettings)
+                        sh.on_quit(Msg.Quit)
+                        sh.every("poll", std.time.millis(200), Msg.Poll)
+                        if sig_fd >= 0i32 {
+                            sh.fd(sig_fd, Msg.SignalQuit)
+                        }
+                    },
+                    draw_settings,
+                    { mut s, move msg, mut cmds =>
+                        update_app(mut s, move msg, mut cmds)
+                    },
+                )
+                if !titlebar_done {
+                    HokusSys.configure_titlebar()
+                    titlebar_done = true
+                }
+                if state.quit_requested {
+                    state.running = false
+                    break
+                }
+                if !alive {
+                    if state.settings_open {
+                        state.running = false
+                    }
+                    break
+                }
+            }
+            runner.close()
+            HokusSys.memory_pressure_relief()
+        } else {
+            HokusSys.app_pump(200u32)
+            background_step(mut state)
+        }
+    }
+
+    0u8
+}

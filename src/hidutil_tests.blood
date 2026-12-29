@@ -1,0 +1,146 @@
+namespace hokus
+
+test "top_row_matches_apple_actions_and_leaves_standard_function_keys_alone" {
+    let config = Config { suppress_native_behavior: false, ..Config.default() }
+    for c in top_row_controls() {
+        config.set_top_row_key(c.usage, .Some(0x7000_00029))
+    }
+    let managed = managed_mappings(config)
+    let actions: Vec<u64> = []
+    for m in managed {
+        actions.push(((m.from >> 32) << 16) | (m.from & 0xffff))
+    }
+    assert actions == [
+        0xff0005, 0xff0004, 0xff010010, 0xc0221, 0xc00cf, 0x1009b,
+        0xc00b4, 0xc00cd, 0xc00b3, 0xc00e2, 0xc00ea, 0xc00e9,
+    ]
+    config.enabled = false
+    assert managed_mappings(config).is_empty()
+}
+
+test "registry_table_and_conflicts" {
+    let header = "RegistryID  Key                   Value\n10000093a   UserKeyMapping   (null)\n"
+    let empty = "1000007c5   UserKeyMapping   (\n)\n"
+    let row = "100000802 UserKeyMapping ({ HIDKeyboardModifierMappingDst = 0x70000006D; HIDKeyboardModifierMappingSrc = 0x700000039; })"
+    assert parse_user_mappings("$header$empty")?.is_empty()
+    let def = managed_mappings(Config.default())
+    assert def[0].valid()
+    assert parse_user_mappings("$header$row\n$row")? == def
+
+    let conflict = try {
+        let _ = parse_user_mappings("$header$empty$row")?
+        false
+    } catch {
+        HokusError.Msg { .. } => true
+    }
+    assert conflict
+
+    let bad = try {
+        let _ = parse_user_mappings("UserKeyMapping: ({HIDKeyboardModifierMappingSrc=1;},{HIDKeyboardModifierMappingDst=2;})")?
+        false
+    } catch {
+        HokusError.Msg { .. } => true
+    }
+    assert bad
+}
+
+test "interrupted_transition_keeps_latest_external_mapping" {
+    let external: Vec<KeyMapping> = [KeyMapping { from: CAPS_LOCK, to: 0x7000_00004 }]
+    let first = managed_mappings(Config.default())
+    let (_, owned) = Recovery.empty().plan(external.view_of(), first.view_of())
+    let next: Vec<KeyMapping> = [KeyMapping { from: CAPS_LOCK, to: 0x7000_00005 }]
+    let (_, pending) = owned.plan(first.view_of(), next.view_of())
+
+    let c1 = first.clone()
+    restore_owned_sources(mut c1, pending.applied.view_of(), pending.original.view_of())
+    assert c1 == external
+
+    let c2 = next.clone()
+    restore_owned_sources(mut c2, pending.applied.view_of(), pending.original.view_of())
+    assert c2 == external
+
+    let (_, refreshed) = owned.plan(next.view_of(), owned.applied.view_of())
+    assert refreshed.original == next
+}
+
+test "parses_existing_mapping_pairs" {
+    let output = "UserKeyMapping: (\n {\n HIDKeyboardModifierMappingSrc = 1;\n HIDKeyboardModifierMappingDst = 2;\n }\n)"
+    assert parse_user_mappings(output)?.len() == 1
+}
+
+test "parses_hex_usages_from_hidutil" {
+    let output = "UserKeyMapping: (\n {\n HIDKeyboardModifierMappingSrc = 0x700000039;\n HIDKeyboardModifierMappingDst = 0x70000006D;\n }\n)"
+    let parsed = parse_user_mappings(output)?
+    assert parsed[0].from == CAPS_LOCK
+    assert parsed[0].to == F18
+}
+
+test "refuses_incomplete_or_invalid_mapping_pairs" {
+    let bad = [
+        "UserKeyMapping: (\n {\n HIDKeyboardModifierMappingSrc = 1;\n }\n)",
+        "UserKeyMapping: (\n {\n HIDKeyboardModifierMappingSrc = nope;\n HIDKeyboardModifierMappingDst = 2;\n }\n)",
+    ]
+    for output in bad {
+        let failed = try {
+            let _ = parse_user_mappings(output)?
+            false
+        } catch {
+            HokusError.Msg { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "recovery_journal_round_trips_original_and_applied_mappings" {
+    let rec = Recovery {
+        original: [KeyMapping { from: 1, to: 2 }]
+        applied: [KeyMapping { from: 1, to: 3 }]
+    }
+    let decoded = Recovery.parse_toml(rec.to_toml()?)?
+    let current = decoded.applied.clone()
+    restore_owned_sources(mut current, decoded.applied.view_of(), decoded.original.view_of())
+    assert current[0].to == 2
+}
+
+test "replaces_only_hokus_sources_and_restores_original" {
+    let original: Vec<KeyMapping> = [
+        KeyMapping { from: CAPS_LOCK, to: 99 },
+        KeyMapping { from: 7, to: 8 },
+    ]
+    let current = original.clone()
+    let managed = managed_mappings(Config.default())
+    replace_sources(mut current, managed.view_of())
+    restore_owned_sources(mut current, managed.view_of(), original.view_of())
+    assert current.len() == 2
+    assert original[0].to == 99
+    let found_caps = false
+    for m in current {
+        if m.from == CAPS_LOCK {
+            assert m.to == 99
+            found_caps = true
+        }
+    }
+    assert found_caps
+}
+
+test "property_restore_roundtrip_preserves_external_mappings" {
+    verify.property(seed: 1337, trials: 150) { mut t =>
+        let ext_to = t.uint_span(1, 50)
+        let ext_from = t.uint_span(100, 120)
+        let external: Vec<KeyMapping> = [
+            KeyMapping { from: CAPS_LOCK, to: ext_to },
+            KeyMapping { from: ext_from, to: ext_to + 1 },
+        ]
+        let managed = managed_mappings(Config.default())
+        let (next, journal) = Recovery.empty().plan(external.view_of(), managed.view_of())
+        restore_owned_sources(mut next, journal.applied.view_of(), journal.original.view_of())
+        // Both original mappings must survive verbatim.
+        let saw_caps = false
+        let saw_ext = false
+        for m in next {
+            if m.from == CAPS_LOCK && m.to == ext_to { saw_caps = true }
+            if m.from == ext_from && m.to == ext_to + 1 { saw_ext = true }
+        }
+        saw_caps && saw_ext && next.len() == 2
+    }
+}

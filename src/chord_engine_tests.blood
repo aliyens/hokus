@@ -1,0 +1,173 @@
+namespace hokus
+
+test "caps_lock_emits_and_releases_the_chord_without_a_second_key" {
+    for shift in [false, true] {
+        let chord = Modifiers { include_shift: shift, ..Modifiers.default() }.flags()
+        let keys = Keys.new(trigger_keycode("CapsLock"), chord)
+        let codes: Vec<u16> = []
+        let flags_list: Vec<u64> = []
+
+        let (d1, b1) = keys.handle(0x4fu16, EVT_KEY_DOWN, FLAG_FN)
+        assert d1 == .Drop
+        for i in 0..b1.count.to_u64() {
+            codes.push(b1.events[i].keycode)
+            flags_list.push(b1.events[i].flags)
+        }
+        let (d2, b2) = keys.handle(0x4fu16, EVT_KEY_UP, FLAG_FN)
+        assert d2 == .Drop
+        for i in 0..b2.count.to_u64() {
+            codes.push(b2.events[i].keycode)
+            flags_list.push(b2.events[i].flags)
+        }
+
+        if shift {
+            assert codes == [59u16, 58u16, 55u16, 56u16, 56u16, 55u16, 58u16, 59u16]
+        } else {
+            assert codes == [59u16, 58u16, 55u16, 55u16, 58u16, 59u16]
+        }
+        let expected = FLAG_COMMAND | FLAG_OPTION | FLAG_CONTROL | (if shift { FLAG_SHIFT } else { 0 })
+        assert flags_list[flags_list.len() / 2 - 1] == expected
+        assert flags_list[flags_list.len() - 1] == 0
+    }
+}
+
+test "caps_lock_sends_only_selected_flags_and_releases_fn" {
+    let chord = Modifiers.default().flags()
+    let keys = Keys.new(.Some(0x4fu16), chord)
+    let _ = keys.handle(0x4fu16, EVT_KEY_DOWN, FLAG_FN)
+    let (dec, _) = keys.handle(0u16, EVT_KEY_DOWN, FLAG_FN)
+    assert dec == .KeepFlags { flags: chord }
+
+    let keys2 = Keys.new(.Some(0x4fu16), FLAG_FN | FLAG_SHIFT)
+    let (_, b1) = keys2.handle(0x4fu16, EVT_KEY_DOWN, FLAG_FN)
+    let (dec2, _) = keys2.handle(0u16, EVT_KEY_DOWN, 0)
+    assert dec2 == .KeepFlags { flags: FLAG_FN | FLAG_SHIFT }
+    let (_, b2) = keys2.handle(0x4fu16, EVT_KEY_UP, FLAG_FN)
+    assert b1.count == 2u32
+    assert b1.events[0].flags == FLAG_SHIFT
+    assert b1.events[1].flags == (FLAG_FN | FLAG_SHIFT)
+    assert b2.count == 2u32
+    assert b2.events[0].flags == FLAG_SHIFT
+    assert b2.events[1].flags == 0
+}
+
+test "removes_only_trigger_and_never_releases_physical_control" {
+    let keys = Keys { trigger: .Some(0x38u16), chord: 0, held: true, sent: 0 }
+    let (dec, _) = keys.handle(0u16, EVT_KEY_DOWN, FLAG_SHIFT)
+    assert dec == .KeepFlags { flags: 0 }
+    assert (keys.without_trigger(FLAG_SHIFT | 6) & FLAG_SHIFT) != 0
+
+    let keys_fn = Keys { trigger: .Some(0x3fu16), chord: 0, held: true, sent: 0 }
+    let (dec_fn, _) = keys_fn.handle(0u16, EVT_KEY_DOWN, FLAG_SHIFT | FLAG_FN)
+    assert dec_fn == .KeepFlags { flags: FLAG_SHIFT }
+
+    let rel = Keys { trigger: .Some(0x3fu16), chord: 0, held: false, sent: FLAG_CONTROL | FLAG_COMMAND }
+    let b = rel.transition(FLAG_CONTROL)
+    assert b.count == 1u32
+    assert b.events[0].flags == FLAG_CONTROL
+    assert rel.sent == 0
+}
+
+test "modifiers_drop_trigger_and_reset_on_disable_or_change" {
+    let chord = Modifiers.default().flags()
+    let pairs: [(u16, u64); 5] = [
+        (0x38u16, FLAG_SHIFT),
+        (0x3du16, FLAG_OPTION),
+        (0x3bu16, FLAG_CONTROL),
+        (0x36u16, FLAG_COMMAND),
+        (0x3fu16, FLAG_FN),
+    ]
+    for (key, flag) in pairs {
+        let keys = Keys.new(.Some(key), chord)
+        let (d1, _) = keys.handle(key, EVT_FLAGS_CHANGED, flag)
+        assert d1 == .Drop
+        let (d2, _) = keys.handle(0u16, EVT_KEY_DOWN, 0)
+        match d2 {
+            .KeepFlags { flags } => assert (flags & FLAG_COMMAND) != 0
+            _ => assert false
+        }
+        let (d3, _) = keys.handle(key, EVT_FLAGS_CHANGED, 0)
+        assert d3 == .Drop
+        assert !keys.held
+
+        let _ = keys.handle(key, EVT_FLAGS_CHANGED, flag)
+        let _ = keys.configure(.None, 0, 0)
+        let _ = keys.configure(.Some(key), chord, 0)
+        assert !keys.held
+    }
+    let caps = Keys.new(.Some(0x4fu16), chord)
+    let (d, _) = caps.handle(0x4fu16, EVT_KEY_DOWN, 0)
+    assert d == .Drop
+    let _ = caps.configure(.Some(0x36u16), chord, 0)
+    assert !caps.held
+}
+
+test "property_release_balances_all_synthesized_modifiers" {
+    verify.property(seed: 42, trials: 200) { mut t =>
+        let chord_bits = t.uint_span(0, 31)
+        let chord: u64 = 0
+        if (chord_bits & 1) != 0 { chord = chord | FLAG_CONTROL }
+        if (chord_bits & 2) != 0 { chord = chord | FLAG_OPTION }
+        if (chord_bits & 4) != 0 { chord = chord | FLAG_COMMAND }
+        if (chord_bits & 8) != 0 { chord = chord | FLAG_SHIFT }
+        if (chord_bits & 16) != 0 { chord = chord | FLAG_FN }
+
+        let keys = Keys.new(.Some(0x4fu16), chord)
+        let steps = t.uint_span(1, 16)
+        for _s in 0..steps {
+            let pick = t.pick(4)
+            if pick == 0 {
+                let _ = keys.handle(0x4fu16, EVT_KEY_DOWN, FLAG_FN)
+            } else if pick == 1 {
+                let _ = keys.handle(0x4fu16, EVT_KEY_UP, FLAG_FN)
+            } else if pick == 2 {
+                let _ = keys.handle(0x26u16, EVT_KEY_DOWN, FLAG_FN)
+            } else {
+                let _ = keys.release(0)
+            }
+        }
+        let _ = keys.release(0)
+        !keys.held && keys.sent == 0
+    }
+}
+
+@tag("bench")
+test "benchmark_c_vs_blood_chord_callback" {
+    let iters: u64 = 2_000_000
+    let chord = Modifiers.default().flags()
+    let z = SynthEvent { keycode: 0u16, key_down: 0u8, flags: 0 }
+    let synth: [SynthEvent; 5] = [z, z, z, z, z]
+    let out_flags: u64 = 0
+    let out_count: u32 = 0
+
+    // Benchmark 1: C hot path via extern service
+    provide { HokusSys } {
+        HokusSys.c_chord_reset(0x4fi32, chord)
+        let t0 = HokusSys.now_ns()
+        for i in 0..iters {
+            let kind = if (i & 3) == 0 { EVT_KEY_DOWN } else if (i & 3) == 2 { EVT_KEY_UP } else { EVT_KEY_DOWN }
+            let kc = if (i & 1) == 0 { 0x4fu16 } else { 0x26u16 }
+            let _ = HokusSys.c_chord_handle(kc, kind, FLAG_FN, mut out_flags, mut synth, mut out_count)
+        }
+        let t1 = HokusSys.now_ns()
+        let c_ns = t1 - t0
+        let c_per_op = c_ns / iters
+
+        // Benchmark 2: Pure Blood @export chord handler
+        let bstate = CKeys { trigger: 0x4fi32, held: 0u8, chord, sent: 0 }
+        let t2 = HokusSys.now_ns()
+        for i in 0..iters {
+            let kind = if (i & 3) == 0 { EVT_KEY_DOWN } else if (i & 3) == 2 { EVT_KEY_UP } else { EVT_KEY_DOWN }
+            let kc = if (i & 1) == 0 { 0x4fu16 } else { 0x26u16 }
+            let _ = blood_chord_handle(mut bstate, kc, kind, FLAG_FN, mut out_flags, mut synth, mut out_count)
+        }
+        let t3 = HokusSys.now_ns()
+        let b_ns = t3 - t2
+        let b_per_op = b_ns / iters
+
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("iters=$iters | C hot path=${c_ns}ns (${c_per_op}ns/op) | Blood chord=${b_ns}ns (${b_per_op}ns/op)")
+        }
+        assert c_ns > 0 && b_ns > 0
+    }
+}

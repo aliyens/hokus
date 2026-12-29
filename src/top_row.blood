@@ -1,0 +1,163 @@
+namespace hokus
+
+@derive(Eq, Show)
+pub struct ControlSpec {
+    pub name: str
+    pub usage: u64
+}
+
+pub const TOP_ROW_COUNT: u64 = 12
+pub const OTHER_CONTROLS_COUNT: u64 = 7
+
+// Apple FnFunctionUsageMap, in physical order, with hidutil's 32-bit page shift.
+pub fn top_row_controls() -> Vec<ControlSpec> {
+    [
+        ControlSpec { name: "Brightness down", usage: 0x00ff_0000_0005 },
+        ControlSpec { name: "Brightness up", usage: 0x00ff_0000_0004 },
+        ControlSpec { name: "Mission Control", usage: 0xff01_0000_0010 },
+        ControlSpec { name: "Spotlight", usage: 0x000c_0000_0221 },
+        ControlSpec { name: "Dictation", usage: 0x000c_0000_00cf },
+        ControlSpec { name: "Do Not Disturb", usage: 0x0001_0000_009b },
+        ControlSpec { name: "Previous track", usage: 0x000c_0000_00b4 },
+        ControlSpec { name: "Play / Pause", usage: 0x000c_0000_00cd },
+        ControlSpec { name: "Next track", usage: 0x000c_0000_00b3 },
+        ControlSpec { name: "Mute", usage: 0x000c_0000_00e2 },
+        ControlSpec { name: "Volume down", usage: 0x000c_0000_00ea },
+        ControlSpec { name: "Volume up", usage: 0x000c_0000_00e9 },
+    ]
+}
+
+pub fn other_controls() -> Vec<ControlSpec> {
+    [
+        ControlSpec { name: "Brightness down", usage: 0x000c_0000_0070 },
+        ControlSpec { name: "Brightness up", usage: 0x000c_0000_006f },
+        ControlSpec { name: "Previous track", usage: 0x000c_0000_00b6 },
+        ControlSpec { name: "Next track", usage: 0x000c_0000_00b5 },
+        ControlSpec { name: "Launchpad", usage: 0xff01_0000_0004 },
+        ControlSpec { name: "Backlight down", usage: 0x00ff_0000_0009 },
+        ControlSpec { name: "Backlight up", usage: 0x00ff_0000_0008 },
+    ]
+}
+
+pub fn control_name(source: u64) -> Option<str> {
+    let top = top_row_controls()
+    for c in top {
+        if c.usage == source {
+            return .Some(c.name.clone())
+        }
+    }
+    let other = other_controls()
+    for c in other {
+        if c.usage == source {
+            return .Some(c.name.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct TopRowLayout {
+    pub controls: Vec<ControlSpec>
+    pub fallback: bool = false
+    pub unsupported: bool = false
+    pub standard_keys: bool = false
+}
+
+pub fn TopRowLayout.empty() -> TopRowLayout {
+    TopRowLayout { controls: [], fallback: false, unsupported: false, standard_keys: false }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let trimmed = s.trim()
+    let hex = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed[2..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if hex.is_empty() || hex.len() > 8 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | digit
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn TopRowLayout.parse(output: str) -> TopRowLayout {
+    let layout = TopRowLayout.empty()
+    let marker = "\"FnFunctionUsageMap\" = "
+    for line in output.lines() {
+        let idx = try {
+            line.find(marker)?
+        } catch {
+            NotFound => continue
+        }
+        let raw_val = line[(idx + marker.len())..line.len()].trim()
+        let unquoted = if raw_val.len() >= 2 && raw_val.starts_with("\"") && raw_val.ends_with("\"") {
+            raw_val[1..(raw_val.len() - 1)].clone()
+        } else {
+            raw_val.clone()
+        }
+        let parts = unquoted.split(",")
+        let i: u64 = 0
+        while i < parts.len() {
+            let src_opt = parse_hex_u32(parts[i])
+            i = i + 1
+            let act_opt: Option<u32> = if i < parts.len() {
+                let a = parse_hex_u32(parts[i])
+                i = i + 1
+                a
+            } else {
+                .None
+            }
+            match (src_opt, act_opt) {
+                (.Some(src), .Some(action)) if src >= 0x7003au32 && src <= 0x70045u32 => {
+                    let a64 = action.to_u64()
+                    let key = ((a64 >> 16) << 32) | (a64 & 0xffff)
+                    if control_name(key) is .Some(name) {
+                        let exists = false
+                        for c in layout.controls {
+                            if c.usage == key {
+                                exists = true
+                            }
+                        }
+                        if !exists {
+                            layout.controls.push(ControlSpec { name, usage: key })
+                        }
+                    } else {
+                        layout.unsupported = true
+                    }
+                }
+                _ => {
+                    layout.unsupported = true
+                }
+            }
+        }
+    }
+    if layout.controls.is_empty() && !layout.unsupported {
+        layout.fallback = true
+        let defaults = top_row_controls()
+        for c in defaults {
+            layout.controls.push(c.clone())
+        }
+    }
+    layout
+}
+
+pub fn TopRowLayout.detect() -> TopRowLayout needs { LayoutBackend } {
+    let ioreg_out = LayoutBackend.read_ioreg()
+    let layout = TopRowLayout.parse(ioreg_out)
+    layout.standard_keys = LayoutBackend.read_standard_fn_keys()
+    layout
+}

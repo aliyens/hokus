@@ -1,0 +1,504 @@
+namespace hokus
+
+pub const CAPS_LOCK: u64 = 0x7000_00039
+
+@derive(Eq, Show)
+pub struct Recovery {
+    pub original: Vec<KeyMapping> = []
+    pub applied: Vec<KeyMapping> = []
+}
+
+pub fn Recovery.empty() -> Recovery {
+    Recovery { original: [], applied: [] }
+}
+
+priv fn contains_mapping(list: [KeyMapping], target: KeyMapping) -> bool {
+    for m in list {
+        if m == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_from(list: [KeyMapping], from: u64) -> bool {
+    for m in list {
+        if m.from == from {
+            return true
+        }
+    }
+    false
+}
+
+pub fn restore_owned_sources(mut current: Vec<KeyMapping>, applied: [KeyMapping], original: [KeyMapping]) {
+    for owned in applied {
+        let found: Option<u64> = .None
+        for i in 0..current.len() {
+            if current[i].from == owned.from {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { continue }
+        if current[idx].to != owned.to {
+            continue
+        }
+        // Remove element preserving order.
+        let next: Vec<KeyMapping> = []
+        for i in 0..current.len() {
+            if i != idx {
+                next.push(current[i])
+            }
+        }
+        for saved in original {
+            if saved.from == owned.from {
+                next.push(saved)
+                break
+            }
+        }
+        current = next
+    }
+}
+
+pub fn replace_sources(mut current: Vec<KeyMapping>, replacements: [KeyMapping]) {
+    for rep in replacements {
+        let next: Vec<KeyMapping> = []
+        for m in current {
+            if m.from != rep.from {
+                next.push(m)
+            }
+        }
+        next.push(rep)
+        current = next
+    }
+}
+
+priv fn sort_mappings_by_from(mut list: Vec<KeyMapping>) {
+    let n = list.len()
+    for i in 1..n {
+        let cur = list[i]
+        let j = i
+        while j > 0 && list[j - 1].from > cur.from {
+            list[j] = list[j - 1]
+            j = j - 1
+        }
+        list[j] = cur
+    }
+}
+
+priv fn same_mappings(a: [KeyMapping], b: [KeyMapping]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Recovery.plan(r: Recovery, current: [KeyMapping], managed: [KeyMapping]) -> (Vec<KeyMapping>, Recovery) {
+    let baseline = current.to_vec()
+    restore_owned_sources(mut baseline, r.applied.view_of(), r.original.view_of())
+    let next = baseline.clone()
+    replace_sources(mut next, managed)
+    sort_mappings_by_from(mut next)
+
+    let applied: Vec<KeyMapping> = []
+    for m in r.applied {
+        if contains_mapping(current, m) {
+            applied.push(m)
+        }
+    }
+    for m in managed {
+        if !contains_mapping(applied.view_of(), m) {
+            applied.push(m)
+        }
+    }
+    let kept_orig: Vec<KeyMapping> = []
+    for m in baseline {
+        if contains_from(applied.view_of(), m.from) {
+            kept_orig.push(m)
+        }
+    }
+    (next, Recovery { original: kept_orig, applied })
+}
+
+pub fn Recovery.to_toml(r: Recovery) -> str fails { HokusError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("original = [\n")
+    for m in r.original {
+        out.push_str("    { from = ")
+        out.push_u64(m.from)
+        out.push_str(", to = ")
+        out.push_u64(m.to)
+        out.push_str(" },\n")
+    }
+    out.push_str("]\napplied = [\n")
+    for m in r.applied {
+        out.push_str("    { from = ")
+        out.push_u64(m.from)
+        out.push_str(", to = ")
+        out.push_u64(m.to)
+        out.push_str(" },\n")
+    }
+    out.push_str("]\n")
+    out.to_str() catch { Malformed { .. } => fail hokus_err("could not serialize HID recovery state") }
+}
+
+pub fn Recovery.parse_toml(contents: str) -> Recovery fails { HokusError } {
+    let doc = try {
+        toml.parse(contents)?
+    } catch {
+        e => fail hokus_err("invalid HID recovery state: $e")
+    }
+    let orig = parse_raw_mapping_array(doc, "original")?
+    let appl = parse_raw_mapping_array(doc, "applied")?
+    Recovery { original: orig, applied: appl }
+}
+
+priv fn parse_raw_mapping_array(v: toml.Value, key: str) -> Vec<KeyMapping> fails { HokusError } {
+    let out: Vec<KeyMapping> = []
+    let .Some(items) = v.get_array(key) else {
+        return out
+    }
+    for item in items {
+        let .Some(f) = item.get_int("from") else { fail hokus_err("recovery missing from") }
+        let .Some(t) = item.get_int("to") else { fail hokus_err("recovery missing to") }
+        if f < 0 || t < 0 { fail hokus_err("recovery negative usage") }
+        out.push(KeyMapping { from: f.to_u64(), to: t.to_u64() })
+    }
+    out
+}
+
+pub fn managed_mappings(c: Config) -> Vec<KeyMapping> {
+    let mappings: Vec<KeyMapping> = []
+    if c.enabled && c.suppress_native_behavior && c.trigger == "CapsLock" {
+        mappings.push(KeyMapping { from: CAPS_LOCK, to: F18 })
+    }
+    if c.enabled {
+        for m in c.f_key_mappings {
+            mappings.push(m)
+        }
+        for m in c.top_row_mappings {
+            mappings.push(m)
+        }
+    }
+    mappings
+}
+
+priv fn parse_usage_token(raw: str) -> u64 fails { HokusError } {
+    let s = raw.trim()
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex = s[2..s.len()]
+        if hex.is_empty() || hex.len() > 16 {
+            fail hokus_err("Invalid HID usage: $s")
+        }
+        let acc: u64 = 0
+        for i in 0..hex.len() {
+            let b = hex.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A').to_u64() + 10
+            } else {
+                fail hokus_err("Invalid HID usage: $s")
+            }
+            acc = (acc << 4) | d
+        }
+        acc
+    } else {
+        try {
+            std.num.parse_u64(s)?
+        } catch {
+            Malformed { .. } | std.Overflow => fail hokus_err("Invalid HID usage: $s")
+        }
+    }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn parse_list(value: str) -> Vec<KeyMapping> fails { HokusError } {
+    let trimmed = value.trim()
+    if trimmed == "(null)" {
+        return []
+    }
+    if trimmed.len() < 2 || !trimmed.starts_with("(") || !trimmed.ends_with(")") {
+        fail hokus_err("Invalid mapping list")
+    }
+    let body = trimmed[1..(trimmed.len() - 1)].trim()
+    let mappings: Vec<KeyMapping> = []
+    if body.is_empty() {
+        return mappings
+    }
+    let records = body.split(",")
+    for record in records {
+        let rec = record.trim()
+        if rec.is_empty() { continue }
+        if rec.len() < 2 || !rec.starts_with("{") || !rec.ends_with("}") {
+            fail hokus_err("Invalid mapping record")
+        }
+        let fields_str = rec[1..(rec.len() - 1)].trim()
+        let fields = fields_str.split(";")
+        let from_opt: Option<u64> = .None
+        let to_opt: Option<u64> = .None
+        for field in fields {
+            let f = field.trim()
+            if f.is_empty() { continue }
+            let eq = try {
+                f.find("=")?
+            } catch {
+                NotFound => fail hokus_err("Malformed mapping field")
+            }
+            let k = f[0..eq].trim()
+            let v = f[(eq + 1)..f.len()].trim()
+            let parsed = parse_usage_token(v)?
+            match k {
+                "HIDKeyboardModifierMappingSrc" => {
+                    if from_opt is .Some(_) { fail hokus_err("Duplicate mapping field") }
+                    from_opt = .Some(parsed)
+                }
+                "HIDKeyboardModifierMappingDst" => {
+                    if to_opt is .Some(_) { fail hokus_err("Duplicate mapping field") }
+                    to_opt = .Some(parsed)
+                }
+                _ => fail hokus_err("Unknown mapping field")
+            }
+        }
+        let .Some(from_v) = from_opt else { fail hokus_err("Missing source") }
+        let .Some(to_v) = to_opt else { fail hokus_err("Missing destination") }
+        mappings.push(KeyMapping { from: from_v, to: to_v })
+    }
+    sort_mappings_by_from(mut mappings)
+    for i in 1..mappings.len() {
+        if mappings[i - 1].from == mappings[i].from {
+            fail hokus_err("Duplicate keyboard mapping source")
+        }
+    }
+    mappings
+}
+
+pub fn parse_user_mappings(output: str) -> Vec<KeyMapping> fails { HokusError } {
+    let trimmed = output.trim()
+    if trimmed.starts_with("UserKeyMapping:") {
+        return parse_list(trimmed[15..trimmed.len()].trim())?
+    }
+    if trimmed.starts_with("UserKeyMapping =") {
+        return parse_list(trimmed[16..trimmed.len()].trim())?
+    }
+    let nl = try {
+        trimmed.find("\n")?
+    } catch {
+        NotFound => fail hokus_err("Missing hidutil results")
+    }
+    let header = trimmed[0..nl].trim()
+    let cols = header.split(" ")
+    let non_empty: Vec<str> = []
+    for c in cols {
+        let ct = c.trim()
+        if !ct.is_empty() {
+            non_empty.push(ct)
+        }
+    }
+    if non_empty.len() != 3 || non_empty[0] != "RegistryID" || non_empty[1] != "Key" || non_empty[2] != "Value" {
+        fail hokus_err("Unrecognized hidutil output")
+    }
+    let rows = trimmed[(nl + 1)..trimmed.len()]
+    let common: Option<Vec<KeyMapping>> = .None
+    let pos: u64 = 0
+    while pos < rows.len() {
+        while pos < rows.len() && is_ws(rows.byte(pos)) { pos = pos + 1 }
+        if pos >= rows.len() { break }
+        let id_start = pos
+        while pos < rows.len() && !is_ws(rows.byte(pos)) { pos = pos + 1 }
+        let id_end = pos
+        if id_end == id_start { fail hokus_err("Missing registry ID") }
+        for i in id_start..id_end {
+            if !is_ascii_hex(rows.byte(i)) {
+                fail hokus_err("Invalid hidutil registry ID")
+            }
+        }
+        while pos < rows.len() && is_ws(rows.byte(pos)) { pos = pos + 1 }
+        let rest = rows[pos..rows.len()]
+        if !rest.starts_with("UserKeyMapping") {
+            fail hokus_err("Unexpected hidutil key")
+        }
+        pos = pos + 14
+        while pos < rows.len() && is_ws(rows.byte(pos)) { pos = pos + 1 }
+        let val_start = pos
+        let close_rel = try {
+            rows.find_from(")", val_start)?
+        } catch {
+            NotFound => fail hokus_err("Truncated hidutil result")
+        }
+        let val = rows[val_start..(close_rel + 1)]
+        pos = close_rel + 1
+        if val == "(null)" {
+            continue
+        }
+        let list = parse_list(val)?
+        if common is .Some(prev) {
+            if !same_mappings(prev.view_of(), list.view_of()) {
+                fail hokus_err("Devices have different keyboard mappings; refusing a global overwrite")
+            }
+        }
+        common = .Some(list)
+    }
+    match common {
+        .Some(list) => list
+        .None => []
+    }
+}
+
+pub fn format_hidutil_payload(mappings: [KeyMapping]) -> str fails { HokusError } {
+    for m in mappings {
+        if !m.valid() {
+            fail hokus_err("Invalid HID page or usage; keyboard mappings were not written")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"UserKeyMapping\":[")
+    for i in 0..mappings.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"HIDKeyboardModifierMappingSrc\":")
+        out.push_u64(mappings[i].from)
+        out.push_str(",\"HIDKeyboardModifierMappingDst\":")
+        out.push_u64(mappings[i].to)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() catch { Malformed { .. } => fail hokus_err("could not format hidutil payload") }
+}
+
+pub struct Hidutil {
+    pub owned: Recovery = Recovery {}
+}
+
+pub fn Hidutil.new() -> Hidutil {
+    Hidutil { owned: Recovery.empty() }
+}
+
+pub fn Hidutil.owns_caps(h: Hidutil) -> bool {
+    for m in h.owned.applied {
+        if m.from == CAPS_LOCK && m.to == F18 {
+            return true
+        }
+    }
+    false
+}
+
+pub service HidOps {
+    fn read_mappings() -> Vec<KeyMapping> fails { HokusError }
+    fn write_mappings(mappings: [KeyMapping]) fails { HokusError }
+    fn save_recovery(r: Recovery) fails { HokusError }
+    fn clear_recovery() fails { HokusError }
+}
+
+pub fn Hidutil.apply(mut h: Hidutil, managed: [KeyMapping]) needs { HidOps } fails { HokusError } {
+    if managed.is_empty() && h.owned.applied.is_empty() {
+        return
+    }
+    for _attempt in 0..3 {
+        let current = HidOps.read_mappings()?
+        let (next, journal) = h.owned.plan(current.view_of(), managed)
+        if !same_mappings(next.view_of(), current.view_of()) {
+            // On restore the existing journal already covers every owned key.
+            let recheck = HidOps.read_mappings()?
+            if !same_mappings(recheck.view_of(), current.view_of()) {
+                continue
+            }
+            if !managed.is_empty() {
+                HidOps.save_recovery(journal)?
+            }
+            HidOps.write_mappings(next.view_of())?
+            h.owned = journal
+            let actual = HidOps.read_mappings()?
+            if !same_mappings(actual.view_of(), next.view_of()) {
+                let remaining: Vec<KeyMapping> = []
+                for m in h.owned.applied {
+                    if contains_mapping(actual.view_of(), m) {
+                        remaining.push(m)
+                    }
+                }
+                h.owned.applied = remaining
+                fail hokus_err("Keyboard mappings changed during update. Check other keyboard utilities.")
+            }
+        } else {
+            h.owned = journal
+        }
+        h.owned.applied = managed.to_vec()
+        if h.owned.applied.is_empty() {
+            HidOps.clear_recovery()?
+        } else {
+            HidOps.save_recovery(h.owned)?
+        }
+        return
+    }
+    fail hokus_err("Keyboard mappings keep changing. No update applied.")
+}
+
+pub layer HidOps.Live(rec_path: str): HidOps needs { HidBackend, HokusSys, std.sys.Fs } {
+    fn read_mappings() -> Vec<KeyMapping> fails { HokusError } {
+        let raw = HidBackend.get_raw()?
+        parse_user_mappings(raw)?
+    }
+    fn write_mappings(mappings: [KeyMapping]) fails { HokusError } {
+        let payload = format_hidutil_payload(mappings)?
+        HidBackend.set_raw(payload)?
+    }
+    fn save_recovery(r: Recovery) fails { HokusError } {
+        write_atomic_durable(rec_path, r.to_toml()?)?
+    }
+    fn clear_recovery() fails { HokusError } {
+        let exists = try {
+            std.sys.Fs.exists(rec_path)?
+        } catch {
+            std.sys.IoError { .. } => fail hokus_err("could not check HID recovery state")
+        }
+        if exists {
+            try {
+                std.sys.Fs.remove(rec_path)?
+            } catch {
+                std.sys.IoError { .. } => fail hokus_err("could not remove HID recovery state")
+            }
+        }
+    }
+}
+
+pub fn Hidutil.update_live(mut h: Hidutil, c: Config, rec_path: str) needs { HidBackend, HokusSys, std.sys.Fs } fails { HokusError } {
+    let managed = managed_mappings(c)
+    provide { HidOps.Live(rec_path.clone()) } {
+        h.apply(managed.view_of())?
+    }
+}
+
+pub fn recover_pending(rec_path: str) needs { HidBackend, HokusSys, std.sys.Fs } fails { HokusError } {
+    let exists = try {
+        std.sys.Fs.exists(rec_path)?
+    } catch {
+        std.sys.IoError { .. } => fail hokus_err("could not check HID recovery state")
+    }
+    if !exists {
+        return
+    }
+    let contents = try {
+        std.sys.Fs.read_text(rec_path)?
+    } catch {
+        std.sys.IoError { .. } => fail hokus_err("could not read HID recovery state")
+        Malformed { .. } => fail hokus_err("invalid UTF-8 in HID recovery state")
+    }
+    let recovery = Recovery.parse_toml(contents)?
+    let h = Hidutil { owned: recovery }
+    provide { HidOps.Live(rec_path.clone()) } {
+        h.apply([])?
+    }
+}

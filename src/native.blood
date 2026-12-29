@@ -1,0 +1,112 @@
+namespace hokus
+
+@repr(C) @derive(Copy)
+pub struct SynthEvent {
+    pub keycode: u16
+    pub key_down: u8
+    pub _pad0: u8 = 0u8
+    pub _pad1: u8 = 0u8
+    pub _pad2: u8 = 0u8
+    pub _pad3: u8 = 0u8
+    pub _pad4: u8 = 0u8
+    pub flags: u64
+}
+
+pub extern service HokusSys {
+    // Instance lock
+    fn acquire_instance_lock() -> i32 = "hokus_acquire_instance_lock"
+    fn release_instance_lock() = "hokus_release_instance_lock"
+
+    // Permissions
+    fn check_accessibility() -> bool = "hokus_check_accessibility"
+    fn check_input_monitoring() -> bool = "hokus_check_input_monitoring"
+    fn open_accessibility() = "hokus_open_accessibility"
+    fn open_input_monitoring() = "hokus_open_input_monitoring"
+
+    // App activation policy, titlebar, alerts, dialogs
+    fn set_accessory(accessory: bool, dock_icon_path: Option<std.ffi.CStr>) = "hokus_set_accessory"
+    fn configure_titlebar() = "hokus_configure_titlebar"
+    fn app_pump(wait_ms: u32) = "hokus_app_pump"
+    fn memory_pressure_relief() = "hokus_memory_pressure_relief"
+    fn show_error_alert(title: std.ffi.CStr, message: std.ffi.CStr) = "hokus_show_error_alert"
+    fn pick_icon_file(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "hokus_pick_icon_file"
+    fn observe_minimize() = "hokus_observe_minimize"
+    fn take_minimized() -> bool = "hokus_take_minimized"
+
+    // Menu bar status item
+    fn tray_init(enabled: bool, cb: Option<std.ffi.Ptr<u8>>) -> i32 = "hokus_tray_init"
+    fn tray_take_action() -> i32 = "hokus_tray_take_action"
+    fn tray_set_enabled(enabled: bool) = "hokus_tray_set_enabled"
+    fn tray_set_title(title: std.ffi.CStr) -> i32 = "hokus_tray_set_title"
+    fn tray_set_sf_symbol(name: std.ffi.CStr, is_template: bool) -> i32 = "hokus_tray_set_sf_symbol"
+    fn tray_set_image_file(path: std.ffi.CStr, is_template: bool) -> i32 = "hokus_tray_set_image_file"
+    fn tray_set_rgba(@ptr rgba: [u8], width: u32, height: u32, is_template: bool) -> i32 = "hokus_tray_set_rgba"
+    fn tray_destroy() = "hokus_tray_destroy"
+
+    // Autostart (SMAppService)
+    fn autostart_enabled() -> bool = "hokus_autostart_enabled"
+    fn autostart_set(enable: bool, interactive: bool, @ptr mut err_buf: [u8], err_cap: u64) -> i32 = "hokus_autostart_set"
+    fn autostart_launched_at_login() -> bool = "hokus_autostart_launched_at_login"
+    fn observe_launch() = "hokus_observe_launch"
+    fn take_open_on_launch() -> bool = "hokus_take_open_on_launch"
+    fn has_legacy_agent() -> bool = "hokus_has_legacy_agent"
+    fn remove_legacy_agent() = "hokus_remove_legacy_agent"
+
+    // Watchdog & signals
+    fn watchdog_start() -> i32 = "hokus_watchdog_start"
+    fn watchdog_take_pending() -> bool = "hokus_watchdog_take_pending"
+    fn watchdog_stop() = "hokus_watchdog_stop"
+    fn signals_install() = "hokus_signals_install"
+    fn signals_take_terminated() -> bool = "hokus_signals_take_terminated"
+    fn signals_fd() -> i32 = "hokus_signals_fd"
+
+    // Event tap
+    fn event_tap_start() -> i32 = "hokus_event_tap_start"
+    fn event_tap_configure(trigger_keycode: i32, chord_flags: u64) = "hokus_event_tap_configure"
+    fn event_tap_ready() -> bool = "hokus_event_tap_ready"
+    fn event_tap_stop() = "hokus_event_tap_stop"
+
+    // Durable atomic file write
+    fn write_file_atomic(path: std.ffi.CStr, @ptr data: [u8], len: u64) -> i32 = "hokus_write_file_atomic"
+
+    // C chord baseline for benchmark
+    fn c_chord_reset(trigger_keycode: i32, chord_flags: u64) = "hokus_c_chord_reset"
+    fn c_chord_handle(
+        keycode: u16,
+        kind: u32,
+        flags: u64,
+        mut out_flags: u64,
+        @ptr mut out_events: [SynthEvent],
+        mut out_count: u32,
+    ) -> i32 = "hokus_c_chord_handle"
+
+    fn now_ns() -> u64 = "hokus_now_ns"
+}
+
+pub fn with_cstr_i32(s: str, f: std.ffi.CStr -> i32) -> i32 fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(s)?
+        f(cs)
+    }
+}
+
+pub fn with_cstr_unit(s: str, f: std.ffi.CStr -> ()) fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(s)?
+        f(cs)
+    }
+}
+
+pub fn c_buf_to_str(buf: [u8]) -> str {
+    let end = loop (i: u64 = 0) {
+        if i >= buf.len() || buf[i] == 0u8 {
+            break i
+        }
+        continue(i + 1)
+    }
+    try {
+        std.text.from_utf8_slice(buf[0..end])?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}

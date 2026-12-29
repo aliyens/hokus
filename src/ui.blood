@@ -1,0 +1,571 @@
+namespace hokus
+
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Hyper
+    TopRow
+    General
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Poll
+    SignalQuit
+    CloseSettings
+    Quit
+    ToggleEnabled
+    ToggleControl
+    ToggleOption
+    ToggleCommand
+    ToggleShift
+    ToggleFn
+    ToggleTriggerMenu
+    SelectTrigger { index: u64 }
+    ToggleRecordMode
+    SelectRecordedTrigger { index: u64 }
+    SelectTab { tab: Tab }
+    ToggleTopRowMenu { source: u64 }
+    SelectTopRowTarget { source: u64, index: u64 }
+    SelectIconMode { index: u64 }
+    IconFieldChanged { text: str }
+    CommitIcon
+    ChooseIconFile
+    ToggleTemplateIcon
+    ToggleStartAtLogin
+    OpenAccessibility
+    OpenInputMonitoring
+}
+
+// Color palette matching Hokus dark macOS aesthetic.
+priv fn col_bg() -> ui.Color      { ui.Color.from_rgb(0x16181du32, 1.0) }
+priv fn col_card() -> ui.Color    { ui.Color.srgb(255u8, 255u8, 255u8, 0.045) }
+priv fn col_border() -> ui.Color  { ui.Color.srgb(255u8, 255u8, 255u8, 0.085) }
+priv fn col_key_off() -> ui.Color { ui.Color.from_rgb(0x2b2f38u32, 1.0) }
+priv fn col_key_on() -> ui.Color  { ui.Color.from_rgb(0x9f1d2bu32, 1.0) }
+priv fn col_key_on_hov() -> ui.Color { ui.Color.from_rgb(0xc52a3au32, 1.0) }
+priv fn col_key_border_on() -> ui.Color { ui.Color.from_rgb(0xff5968u32, 1.0) }
+priv fn col_key_border_off() -> ui.Color { ui.Color.from_rgb(0x555964u32, 1.0) }
+priv fn col_text() -> ui.Color    { ui.Color.from_rgb(0xf5f5f7u32, 1.0) }
+priv fn col_muted() -> ui.Color   { ui.Color.from_rgb(0xafb5c0u32, 1.0) }
+priv fn col_link() -> ui.Color    { ui.Color.from_rgb(0xff6b78u32, 1.0) }
+priv fn col_warn() -> ui.Color    { ui.Color.from_rgb(0xffab90u32, 1.0) }
+
+pub struct AppState {
+    pub config: Config
+    pub config_path: str
+    pub recovery_path: str
+    pub hid: Hidutil
+    pub layout: TopRowLayout
+    pub settings_open: bool = true
+    pub tab: Tab = .Hyper
+    pub recording: bool = false
+    pub trigger_menu_open: bool = false
+    pub open_top_row_source: Option<u64> = .None
+    pub icon_field: ui.TextField = ui.TextField {}
+    pub icon_dirty_at_ns: u64 = 0
+    pub tap_ready: bool = false
+    pub accessibility: bool = false
+    pub input_monitoring: bool = false
+    pub keyboard_error: Option<str> = .None
+    pub config_error: Option<str> = .None
+    pub icon_error: Option<str> = .None
+    pub login_error: Option<str> = .None
+    pub dock_icon_path: Option<str> = .None
+    pub last_perm_poll_ns: u64 = 0
+    pub running: bool = true
+    pub quit_requested: bool = false
+    pub should_sync_tap: bool = true
+    pub should_sync_hid: bool = true
+    pub should_detect_layout: bool = true
+}
+
+pub fn AppState.has_access(s: AppState) -> bool {
+    s.tap_ready && s.accessibility && s.input_monitoring
+}
+
+pub fn AppState.status_info(s: AppState) -> (str, ui.kit.BadgeTone) {
+    if s.keyboard_error is .Some(_) {
+        ("Mapping failed", .Danger)
+    } else if !s.config.enabled {
+        ("Paused", .Neutral)
+    } else if s.recording {
+        ("Recording", .Accent)
+    } else if !s.has_access() {
+        ("Permissions needed", .Warn)
+    } else {
+        ("Active", .Ok)
+    }
+}
+
+priv fn card_box(mut v: ui.View<Msg>, pad_x: f32 = 16.0, pad_y: f32 = 13.0) -> ui.Box {
+    let st = v.style(ui.Style {
+        bg: .Some(col_card())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(pad_x, pad_y)
+    })
+    ui.Box { style: st, gap: 10.0 }
+}
+
+priv fn section_label(mut v: ui.View<Msg>, key: str, title: str) {
+    let st = v.style(ui.Style {
+        color: .Some(col_text())
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    v.text(key, title, st)
+}
+
+priv fn muted_text(mut v: ui.View<Msg>, key: str, body: str, size: f32 = 12.5) {
+    let st = v.style(ui.Style {
+        color: .Some(col_muted())
+        font: ui.Font { size_pt: size }
+    })
+    v.text(key, body, st)
+}
+
+priv fn keycap(mut v: ui.View<Msg>, key: str, symbol: str, name: str, selected: bool, move msg: Msg) {
+    let bg = if selected { col_key_on() } else { col_key_off() }
+    let hov = if selected { col_key_on_hov() } else { ui.Color.from_rgb(0x3a3f4bu32, 1.0) }
+    let border = if selected { col_key_border_on() } else { col_key_border_off() }
+    let fg = if selected { ui.Color.from_rgb(0xffffffu32, 1.0) } else { col_muted() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hov)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(4.0, 9.0)
+        color: .Some(fg)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 3.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        let sym_st = v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 18.0, face: ui.FACE_MEDIUM, explicit_face: true }
+        })
+        let lbl_st = v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+        })
+        v.text("sym", symbol, sym_st)
+        v.text("lbl", name, lbl_st)
+    }
+}
+
+priv fn draw_warnings(s: AppState, mut v: ui.View<Msg>) {
+    if s.keyboard_error is .Some(msg) {
+        ui.kit.callout(mut v, "warn_kb", .Danger, "Keyboard mapping error", msg, .Dark)
+    }
+    if s.config_error is .Some(msg) {
+        ui.kit.callout(mut v, "warn_cfg", .Warn, "Settings could not be saved", msg, .Dark)
+    }
+    if s.icon_error is .Some(msg) {
+        ui.kit.callout(mut v, "warn_ico", .Warn, "Menu bar icon warning", msg, .Dark)
+    }
+    if s.login_error is .Some(msg) {
+        ui.kit.callout(mut v, "warn_login", .Warn, "Login item", msg, .Dark)
+    }
+}
+
+priv fn draw_permission_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    name: str,
+    detail: str,
+    allowed: bool,
+    move msg: Msg,
+) {
+    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+        v.row("permission_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        let lbl_st = v.style(ui.Style {
+            color: .Some(col_text())
+            font: ui.Font { size_pt: 13.5 }
+        })
+        v.text("name", name, lbl_st)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        if allowed {
+            ui.kit.badge(mut v, "badge", "Allowed", .Ok, .Dark)
+        } else {
+            let link_st = v.style(ui.Style {
+                color: .Some(col_link())
+                font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true }
+                pad: ui.Insets.xy(4.0, 2.0)
+            })
+            v.button_styled("open", "Open System Settings…", link_st, move msg)
+        }
+        }
+        muted_text(mut v, "permission_detail", detail)
+    }
+}
+
+priv fn draw_hyper_tab(s: AppState, mut v: ui.View<Msg>) {
+    let presets = preset_trigger_labels()
+    let preset_ids = preset_trigger_ids()
+    let sel_preset: Option<u64> = .None
+    for i in 0..preset_ids.len() {
+        if preset_ids[i] == s.config.trigger {
+            sel_preset = .Some(i)
+        }
+    }
+    let trig_label = display_trigger(s.config.trigger)
+
+    v.col("hyper_body", ui.Box { gap: 16.0 }) { mut v =>
+        // Trigger key card
+        let cbox = card_box(mut v, 16.0, 12.0)
+        v.col("trigger_card", cbox) { mut v =>
+            v.row("trig_row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                let tl_st = v.style(ui.Style {
+                    color: .Some(col_text())
+                    font: ui.Font { size_pt: 13.5 }
+                })
+                v.text("trig_lbl", "Trigger key", tl_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                v.col("trig_sel_wrap", ui.Box { w: .Fixed { pt: 170.0 }, h: .Hug }) { mut v =>
+                    ui.kit.select(
+                        mut v,
+                        "trig_sel",
+                        trig_label,
+                        presets.view_of(),
+                        sel_preset,
+                        s.trigger_menu_open,
+                        .Dark,
+                        Msg.ToggleTriggerMenu,
+                        { ix => Msg.SelectTrigger { index: ix } },
+                    )
+                }
+                let rec_label = if s.recording { "Cancel" } else { "Pick Key…" }
+                let rec_kind: ui.kit.ButtonKind = if s.recording { .Danger } else { .Secondary }
+                ui.kit.button(mut v, "rec_btn", rec_label, .{ kind: rec_kind, size: .Md }, .Dark, Msg.ToggleRecordMode)
+            }
+            if s.recording {
+                let rec_names = recordable_key_names()
+                let rec_ids = recordable_key_ids()
+                let rec_sel: Option<u64> = .None
+                for i in 0..rec_ids.len() {
+                    if rec_ids[i] == s.config.trigger {
+                        rec_sel = .Some(i)
+                    }
+                }
+                ui.kit.divider_oriented(mut v, "rec_div", .Horizontal, .Dark)
+                muted_text(mut v, "rec_hint", "Choose any physical trigger key below:")
+                v.col("rec_list", ui.Box { gap: 4.0 }) { mut v =>
+                    let cols: u64 = 5
+                    let rows = (rec_names.len() + cols - 1) / cols
+                    for r in 0..rows {
+                        v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                            for c in 0..cols {
+                                let idx = r * cols + c
+                                if idx < rec_names.len() {
+                                    let active = rec_sel is .Some(si) && si == idx
+                                    let k: ui.kit.ButtonKind = if active { .Primary } else { .Secondary }
+                                    ui.kit.button(
+                                        mut v,
+                                        "rk_$idx",
+                                        rec_names[idx],
+                                        .{ kind: k, size: .Sm, fill: true },
+                                        .Dark,
+                                        Msg.SelectRecordedTrigger { index: idx },
+                                    )
+                                } else {
+                                    v.spacer("rs_$idx", .Fill, .Fixed { pt: 1.0 })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hyper chord modifier keycaps
+        let m = s.config.modifiers
+        v.col("chord_sec", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+            v.row("chord_row", ui.Box { gap: 8.0 }) { mut v =>
+                keycap(mut v, "k_ctrl", "⌃", "Control", m.include_control, Msg.ToggleControl)
+                keycap(mut v, "k_opt",  "⌥", "Option",  m.include_option,  Msg.ToggleOption)
+                keycap(mut v, "k_cmd",  "⌘", "Command", m.include_command, Msg.ToggleCommand)
+                keycap(mut v, "k_shft", "⇧", "Shift",   m.include_shift,   Msg.ToggleShift)
+                keycap(mut v, "k_fn",   "fn", "Function", m.include_fn,    Msg.ToggleFn)
+            }
+            let preview = if m.flags() == 0 {
+                "Select at least one modifier to activate $trig_label."
+            } else {
+                "Hold $trig_label to press these modifiers together."
+            }
+            muted_text(mut v, "chord_preview", preview)
+        }
+
+        // Permissions section
+        v.col("perm_sec", ui.Box { gap: 8.0 }) { mut v =>
+            section_label(mut v, "perm_hdr", "Permissions")
+            let pbox = card_box(mut v, 16.0, 12.0)
+            v.col("perm_card", pbox) { mut v =>
+                muted_text(mut v, "perm_intro", "Hokus needs both permissions to remap keys. macOS asks you to approve each one in Privacy & Security.")
+                draw_permission_row(
+                    mut v,
+                    "p_ax",
+                    "Accessibility",
+                    "Lets Hokus change or suppress the trigger key and send the Hyper modifiers.",
+                    s.accessibility,
+                    Msg.OpenAccessibility,
+                )
+                ui.kit.divider_oriented(mut v, "p_div", .Horizontal, .Dark)
+                draw_permission_row(
+                    mut v,
+                    "p_in",
+                    "Input Monitoring",
+                    "Lets Hokus detect physical key presses so your chosen trigger works.",
+                    s.input_monitoring,
+                    Msg.OpenInputMonitoring,
+                )
+                if !s.accessibility || !s.input_monitoring {
+                    muted_text(mut v, "perm_steps", "Open each pane, enable Hokus, then return here. If Hokus is missing, add Hokus.app from /Applications with the + button. macOS may ask you to quit and reopen Hokus.")
+                } else if !s.tap_ready {
+                    muted_text(mut v, "perm_wait", "Permissions are allowed. Waiting for the keyboard event tap to become ready…")
+                } else {
+                    muted_text(mut v, "perm_ready", "Permissions confirmed. Hokus is ready to handle keyboard input.")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_top_row_cell(
+    s: AppState,
+    ctrl: ControlSpec,
+    targets: [TargetKey],
+    labels: [str],
+    slot: str,
+    mut v: ui.View<Msg>,
+) {
+    let current: Option<u64> = .None
+    for m in s.config.top_row_mappings {
+        if m.from == ctrl.usage { current = .Some(m.to) }
+    }
+    let sel_ix = find_target_index(targets, current)
+    let is_open = s.open_top_row_source is .Some(src) && src == ctrl.usage
+    v.row(slot, ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let name_st = v.style(ui.Style {
+            color: .Some(col_text())
+            font: ui.Font { size_pt: 12.0 }
+        })
+        v.col("nl", ui.Box { w: .Fixed { pt: 102.0 }, h: .Hug }) { mut v =>
+            v.text("nt", ctrl.name, name_st)
+        }
+        ui.kit.select(
+            mut v,
+            "tsel",
+            "Custom mapping",
+            labels,
+            sel_ix,
+            is_open,
+            .Dark,
+            Msg.ToggleTopRowMenu { source: ctrl.usage },
+            { ix => Msg.SelectTopRowTarget { source: ctrl.usage, index: ix } },
+        )
+    }
+}
+
+priv fn draw_top_row_tab(s: AppState, mut v: ui.View<Msg>) {
+    let hyper_f18 = s.config.trigger == "CapsLock" &&
+        s.config.suppress_native_behavior &&
+        s.config.modifiers.flags() != 0
+    let targets = build_targets(hyper_f18)
+    let labels = target_labels(targets.view_of())
+
+    let controls: Vec<ControlSpec> = []
+    for c in s.layout.controls {
+        controls.push(c.clone())
+    }
+    for saved in s.config.top_row_mappings {
+        let present = false
+        for c in controls {
+            if c.usage == saved.from { present = true }
+        }
+        if !present {
+            if control_name(saved.from) is .Some(name) {
+                controls.push(ControlSpec { name, usage: saved.from })
+            }
+        }
+    }
+
+    let info = if s.layout.standard_keys {
+        "Standard function keys are on. Hold Fn to use printed controls."
+    } else {
+        "Default restores the printed action."
+    }
+    if s.layout.fallback {
+        info.push(" No layout reported. Showing common Apple controls.")
+    }
+    if s.layout.unsupported {
+        info.push(" Unrecognized keys are unavailable.")
+    }
+    if !s.config.f_key_mappings.is_empty() {
+        info.push(" Existing F-key shortcuts are separate.")
+    }
+
+    v.col("top_row_body", ui.Box { gap: 12.0 }) { mut v =>
+        section_label(mut v, "tr_hdr", "Brightness, media and system controls")
+        muted_text(mut v, "tr_info", info)
+        if !controls.is_empty() {
+            let tbox = card_box(mut v, 14.0, 12.0)
+            v.col("tr_card", tbox) { mut v =>
+                let half = (controls.len() + 1) / 2
+                for i in 0..half {
+                    v.row_ix(i, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                        draw_top_row_cell(s, controls[i], targets.view_of(), labels.view_of(), "left", mut v)
+                        if i + half < controls.len() {
+                            draw_top_row_cell(s, controls[i + half], targets.view_of(), labels.view_of(), "right", mut v)
+                        } else {
+                            v.spacer("empty_right", .Fill, .Fixed { pt: 1.0 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_general_tab(s: AppState, mut v: ui.View<Msg>) {
+    let mode_idx: u64 = match s.config.menu_bar_icon {
+        .Default => 0
+        .Emoji { .. } => 1
+        .SfSymbol { .. } => 2
+        .CustomImage { .. } => 3
+    }
+    let mode_labels = ["Default", "Text", "SF Symbol", "Image"]
+
+    v.col("gen_body", ui.Box { gap: 16.0 }) { mut v =>
+        v.col("ico_sec", ui.Box { gap: 8.0 }) { mut v =>
+            section_label(mut v, "ico_hdr", "Menu bar icon")
+            let ibox = card_box(mut v, 16.0, 12.0)
+            v.col("ico_card", ibox) { mut v =>
+                ui.kit.segments(
+                    mut v,
+                    "ico_modes",
+                    mode_labels,
+                    mode_idx,
+                    470.0,
+                    .Dark,
+                    { ix => Msg.SelectIconMode { index: ix } },
+                )
+                if mode_idx != 0 {
+                    let hint = match s.config.menu_bar_icon {
+                        .Emoji { .. } => "Emoji or text"
+                        .SfSymbol { .. } => "Symbol name, e.g. keyboard"
+                        _ => "Choose a PNG or ICO image"
+                    }
+                    v.row("ico_input_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        ui.kit.field(
+                            mut v,
+                            "ico_field",
+                            hint,
+                            s.icon_field,
+                            .Dark,
+                            { move change =>
+                                let f = s.icon_field.clone()
+                                let _ = f.apply_change(change)
+                                Msg.IconFieldChanged { text: f.value.clone() }
+                            },
+                        )
+                        if mode_idx == 3 {
+                            ui.kit.button(mut v, "ico_choose", "Choose…", .{ kind: .Secondary, size: .Md }, .Dark, Msg.ChooseIconFile)
+                        }
+                    }
+                }
+                if mode_idx != 1 {
+                    ui.kit.divider_oriented(mut v, "ico_div", .Horizontal, .Dark)
+                    v.row("tpl_row", ui.Box { align: .Center }) { mut v =>
+                        let lbl_st = v.style(ui.Style {
+                            color: .Some(col_text())
+                            font: ui.Font { size_pt: 13.5 }
+                        })
+                        v.text("tpl_lbl", "Adaptive monochrome", lbl_st)
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        ui.kit.switch(mut v, "tpl_sw", "Adaptive monochrome", s.config.template_icon, Msg.ToggleTemplateIcon, .Dark)
+                    }
+                }
+            }
+        }
+
+        let lbox = card_box(mut v, 16.0, 12.0)
+        v.col("login_card", lbox) { mut v =>
+            v.row("login_row", ui.Box { align: .Center }) { mut v =>
+                let lbl_st = v.style(ui.Style {
+                    color: .Some(col_text())
+                    font: ui.Font { size_pt: 13.5 }
+                })
+                v.text("login_lbl", "Open at Login", lbl_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                ui.kit.switch(mut v, "login_sw", "Open at Login", s.config.start_at_login, Msg.ToggleStartAtLogin, .Dark)
+            }
+        }
+
+        v.row("quit_row", ui.Box { align: .Center }) { mut v =>
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.button(mut v, "quit_btn", "Quit Hokus", .{ kind: .Danger, size: .Md }, .Dark, Msg.Quit)
+        }
+    }
+}
+
+pub fn draw_settings(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(col_bg())
+        pad: ui.Insets { left: 24.0, top: 28.0, right: 24.0, bottom: 20.0 }
+    })
+    let (status_label, status_tone) = s.status_info()
+    let tab_idx: u64 = match s.tab {
+        .Hyper => 0
+        .TopRow => 1
+        .General => 2
+    }
+    let tab_labels = ["Hyper key", "Top row", "General"]
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: root_st }) { mut v =>
+        // Header
+        v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.system_symbol("logo", "command.square.fill", 28.0, 22.0, 2u8, .Color { color: col_link() })
+            let title_st = v.style(ui.Style {
+                color: .Some(col_text())
+                font: ui.Font { size_pt: 20.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+            })
+            v.text("title", "Hokus", title_st)
+            v.spacer("hsp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.badge(mut v, "status", status_label, status_tone, .Dark)
+            ui.kit.switch(mut v, "enable_sw", "Enable Hokus", s.config.enabled, Msg.ToggleEnabled, .Dark)
+        }
+
+        // Segmented tab bar
+        ui.kit.segments(
+            mut v,
+            "tabs",
+            tab_labels,
+            tab_idx,
+            512.0,
+            .Dark,
+            { ix =>
+                let next_tab: Tab = match ix {
+                    0 => .Hyper
+                    1 => .TopRow
+                    _ => .General
+                }
+                Msg.SelectTab { tab: next_tab }
+            },
+        )
+
+        // Scrollable tab content
+        v.scroll("body_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            draw_warnings(s, mut v)
+            match s.tab {
+                .Hyper => draw_hyper_tab(s, mut v)
+                .TopRow => draw_top_row_tab(s, mut v)
+                .General => draw_general_tab(s, mut v)
+            }
+        }
+    }
+}
